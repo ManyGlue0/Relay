@@ -730,6 +730,9 @@ struct Prepared {
     context: Option<u64>,
     /// The conversation already fills most of the context: summarize before replying.
     summarize_first: bool,
+    /// The request's size, when it may summarize first (checked again once the
+    /// server has said its context).
+    start_size: Option<u64>,
 }
 
 /// Agent sessions summarize when a request fills this much of the context.
@@ -831,7 +834,7 @@ fn prepare(core: &Core, chat: &crate::db::Chat, history: &[Message], provider_id
         body["_cache"] = json!(settings.anthropic_cache);
         body["_web"] = json!(chat.summary.web && hosted_web);
     }
-    let context = provider.contexts.get(model).copied().filter(|c| *c > 0);
+    let context = known_context(&provider, model);
     // The last reply's request plus its answer: what the next request starts from.
     let used = history.iter().rev().find(|m| m.role == "assistant" && m.stats.is_some()).and_then(|m| m.stats.as_ref()).and_then(context_of);
     // Not again right after a summary that didn't bring it down (the system
@@ -841,8 +844,32 @@ fn prepare(core: &Core, chat: &crate::db::Chat, history: &[Message], provider_id
     // message, older builds' replies miss their last answer, and a reply that
     // dropped old tool outputs measured less than the full history sent now.
     let size = used.unwrap_or(0).max(estimate_tokens(&messages) + estimate_tokens(&specs));
-    let summarize_first = agent.is_some() && !just_summarized && context.is_some_and(|c| size as f64 >= SUMMARIZE_AT * c as f64);
-    Ok(Prepared { provider, body, messages, specs, routes, settings, agent, context, summarize_first })
+    let start_size = (agent.is_some() && !just_summarized).then_some(size);
+    let summarize_first = start_size.is_some_and(|s| context.is_some_and(|c| s as f64 >= SUMMARIZE_AT * c as f64));
+    Ok(Prepared { provider, body, messages, specs, routes, settings, agent, context, summarize_first, start_size })
+}
+
+/// The model's context as last known: the user's number, else the server's last answer.
+fn known_context(p: &Provider, model: &str) -> Option<u64> {
+    p.contexts.get(model).or_else(|| p.contexts_found.get(model)).copied().filter(|c| *c > 0)
+}
+
+/// The model's context window: the user's number, else what the server says
+/// now (asked before every request: servers reload models with other sizes),
+/// else its last answer. A changed answer is saved and sent to the UI
+/// (`model-context`), which shows it in the composer's meter.
+pub(crate) async fn fresh_context(app: &AppHandle, p: &Provider, model: &str) -> Option<u64> {
+    if let Some(n) = p.contexts.get(model).copied().filter(|n| *n > 0) {
+        return Some(n);
+    }
+    let key = crate::secrets::key(&p.id);
+    let Some(n) = llm::detect_context(&p.base_url, key.as_deref(), model).await else {
+        return known_context(p, model);
+    };
+    if core(app).db.set_context_found(&p.id, model, n).unwrap_or(false) {
+        let _ = app.emit("model-context", json!({ "providerId": p.id, "model": model, "context": n }));
+    }
+    Some(n)
 }
 
 pub fn start_reply(app: &AppHandle, chat_id: &str, parent: &str, provider_id: &str, model: &str) -> Result<Message, String> {
@@ -866,7 +893,7 @@ pub fn start_reply(app: &AppHandle, chat_id: &str, parent: &str, provider_id: &s
     let job = Job {
         app: app.clone(),
         api: p.provider.api.clone(),
-        base: p.provider.base_url,
+        base: p.provider.base_url.clone(),
         key: crate::secrets::key(&p.provider.id),
         body: p.body,
         messages: p.messages,
@@ -877,6 +904,9 @@ pub fn start_reply(app: &AppHandle, chat_id: &str, parent: &str, provider_id: &s
         agent: p.agent.clone(),
         context: p.context,
         summarize_first: p.summarize_first,
+        start_size: p.start_size,
+        provider: p.provider,
+        model: model.to_string(),
         title,
         first_user,
         token,
@@ -1020,7 +1050,7 @@ pub fn continue_reply(app: &AppHandle, chat_id: &str, message_id: &str) -> Resul
     let job = Job {
         app: app.clone(),
         api: p.provider.api.clone(),
-        base: p.provider.base_url,
+        base: p.provider.base_url.clone(),
         key: crate::secrets::key(&p.provider.id),
         body: p.body,
         messages: p.messages,
@@ -1031,6 +1061,9 @@ pub fn continue_reply(app: &AppHandle, chat_id: &str, message_id: &str) -> Resul
         agent: p.agent.clone(),
         context: p.context,
         summarize_first: false,
+        start_size: None,
+        provider: p.provider,
+        model: model.to_string(),
         title: None,
         first_user: String::new(),
         token,
@@ -1155,6 +1188,11 @@ struct Job {
     agent: Option<crate::agent::Ctx>,
     context: Option<u64>,
     summarize_first: bool,
+    /// Where the context comes from: the server is asked again before every request.
+    provider: Provider,
+    model: String,
+    /// The request's size as `prepare` estimated it, when it may summarize first.
+    start_size: Option<u64>,
 }
 
 /// What a continued reply starts from.
@@ -1389,6 +1427,21 @@ impl Job {
     /// Summarizes the session (shown as a "Summarized here" part) and goes on
     /// from the summary: before the new message (`keep_user`), or in place of
     /// the whole conversation, mid-reply. On failure the messages stay as they were.
+    /// Asks the server for the model's context again (before every request),
+    /// unless the user set one.
+    async fn refresh_context(&mut self) {
+        if self.token.is_cancelled() {
+            return;
+        }
+        let found = tokio::select! {
+            n = fresh_context(&self.app, &self.provider, &self.model) => n,
+            _ = self.token.cancelled() => return,
+        };
+        if found.is_some() {
+            self.context = found;
+        }
+    }
+
     async fn summarize(&self, tr: &mut Tracker, messages: &mut Vec<Value>, keep_user: bool) {
         let mut part = Part::Tool {
             id: format!("summary_{}", crate::db::new_id()),
@@ -1692,7 +1745,7 @@ impl Job {
         Some(out.text)
     }
 
-    async fn run(self) {
+    async fn run(mut self) {
         let core = core(&self.app);
         let mut started = Instant::now();
         let mut first_token: Option<Instant> = None;
@@ -1710,7 +1763,8 @@ impl Job {
         let mut have_usage = false;
         let mut finish: Option<String> = None;
         let mut outcome: Result<End, String> = Ok(End::Done);
-        let resume = self.resume.as_ref();
+        let resume_owned = self.resume.take();
+        let resume = resume_owned.as_ref();
         let parts = resume.map(|r| r.parts.clone()).unwrap_or_default();
         let answered = parts.iter().any(|p| matches!(p, Part::Text { text } if !text.trim().is_empty()));
         let mut tr = Tracker {
@@ -1744,6 +1798,11 @@ impl Job {
         // summary waits until the conversation has grown well past it.
         let mut fresh = false;
         let mut floor: Option<u64> = None;
+        // The server may have loaded the model with another context since.
+        self.refresh_context().await;
+        if let (Some(s), Some(c)) = (self.start_size, self.context) {
+            self.summarize_first = s as f64 >= SUMMARIZE_AT * c as f64;
+        }
         if self.summarize_first && !self.token.is_cancelled() {
             self.summarize(&mut tr, &mut messages, true).await;
             fresh = true;
@@ -1756,6 +1815,9 @@ impl Job {
         let mut full_cuts = 0u32;
 
         'rounds: for round in 0..=self.max_rounds {
+            if round > 0 {
+                self.refresh_context().await;
+            }
             // A long reply nearing the context's end: old tool outputs go first,
             // then the session is summarized and the reply carries on from that.
             // The size is the next request's: the last measured one, plus what

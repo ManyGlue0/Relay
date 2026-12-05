@@ -147,7 +147,10 @@ export interface Provider {
   showAll: boolean;
   /** "brand:openai", "lucide:cpu" or an image data URL; null: chosen from the address. */
   icon: string | null;
+  /** Context windows the user set (they win). */
   contexts: Record<string, number>;
+  /** Context windows as the server said last. */
+  contextsFound: Record<string, number>;
   hasKey: boolean;
   sort: number;
   /** The protocol the server speaks. */
@@ -161,6 +164,8 @@ export interface ProviderStatus {
   id: string;
   online: boolean;
   models: string[] | null;
+  /** The models it has loaded (LM Studio, Ollama); null for other servers. */
+  loaded: string[] | null;
 }
 
 export interface Preset {

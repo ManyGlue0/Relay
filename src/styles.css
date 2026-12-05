@@ -475,6 +475,9 @@ body.resizing .titlebar-title {
 }
 .side-row > :not(.row-pill) {
   position: relative;
+  /* Above every pill: one sliding in from a later row would cover this row's
+     icon and label on its way (it paints after them otherwise). */
+  z-index: 1;
 }
 .side-row:hover {
   background: var(--hover);
@@ -630,6 +633,7 @@ body.resizing .titlebar-title {
 }
 .chat-row > :not(.row-pill) {
   position: relative;
+  z-index: 1;
 }
 .chat-row:hover {
   background: var(--hover);
@@ -1644,6 +1648,7 @@ body.resizing .titlebar-title {
 .qdock-tab-label {
   line-height: 18px;
   position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2883,6 +2888,8 @@ body.resizing .titlebar-title {
 }
 .segmented button span {
   position: relative;
+  /* Above the pill sliding in from the next tab (see .side-row). */
+  z-index: 1;
 }
 .segmented button.on {
   color: var(--text);
@@ -2891,6 +2898,7 @@ body.resizing .titlebar-title {
 .segmented-pill,
 .segmented button > .segmented-pill {
   position: absolute;
+  z-index: 0;
   inset: 0;
   border-radius: 8px;
   background: var(--surface-strong);

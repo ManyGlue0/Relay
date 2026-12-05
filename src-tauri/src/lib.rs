@@ -150,6 +150,11 @@ pub fn pdf_text_main(pdf: &str, out: &str) {
 }
 
 pub fn run() {
+    // Every HTTPS connection (model servers, MCP, web tools, the updater) goes
+    // through rustls with aws-lc-rs: X25519MLKEM768, a hybrid post-quantum key
+    // exchange, is offered first. Installed before anything builds a client:
+    // the updater installs ring (no post-quantum exchange) when none is set.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| window::show(app)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))

@@ -705,10 +705,15 @@ mod tests {
     /// Hits the network: `cargo test live_web -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
-    async fn live_web() {
+    async fn live_web_search() {
         let (text, err) = call(SEARCH, &json!({ "query": "tauri 2 release notes", "count": 3 })).await.unwrap();
         println!("{text}");
         assert!(!err && text.contains("1. "));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_web_fetch() {
         let (page, err) = call(FETCH, &json!({ "url": "https://www.rust-lang.org/" })).await.unwrap();
         println!("{}", page.chars().take(600).collect::<String>());
         assert!(!err && page.contains("Rust"));

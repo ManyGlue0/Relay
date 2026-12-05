@@ -179,6 +179,7 @@ pub fn provider_save(core: CoreState, input: ProviderInput) -> Result<Provider, 
         show_all: true,
         icon: None,
         contexts: HashMap::new(),
+        contexts_found: HashMap::new(),
         caps: HashMap::new(),
         caps_user: HashMap::new(),
         has_key: false,
@@ -202,6 +203,7 @@ pub fn provider_save(core: CoreState, input: ProviderInput) -> Result<Provider, 
         p.models.clear();
         p.models_at = 0;
         p.contexts.clear();
+        p.contexts_found.clear();
         p.caps.clear();
     }
     p.name = name.to_string();
@@ -318,6 +320,9 @@ pub struct ProviderStatus {
     online: bool,
     /// What it lists now; None when it doesn't list models.
     models: Option<Vec<String>>,
+    /// The models it has loaded, for servers that list models they haven't
+    /// (LM Studio, Ollama); None for others.
+    loaded: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -338,12 +343,16 @@ pub async fn providers_probe(core: CoreState<'_>) -> Result<ProbeResult, String>
         let key = secrets::key(&p.id);
         let base = p.base_url.clone();
         let api = p.api.clone();
-        async move { llm::probe(&api, &base, key.as_deref()).await }
+        async move {
+            let (online, models) = llm::probe(&api, &base, key.as_deref()).await;
+            let loaded = if online && models.is_some() && api == "openai" { llm::loaded_models(&base, key.as_deref()).await } else { None };
+            (online, models, loaded)
+        }
     });
     let answers = futures_util::future::join_all(checks).await;
     let mut changed = false;
     let mut statuses = Vec::new();
-    for (mut p, (online, models)) in providers.into_iter().zip(answers) {
+    for (mut p, (online, models, loaded)) in providers.into_iter().zip(answers) {
         if let Some(list) = models.as_ref().filter(|l| **l != p.models) {
             p.models = list.clone();
             p.models_at = now_ms();
@@ -351,28 +360,17 @@ pub async fn providers_probe(core: CoreState<'_>) -> Result<ProbeResult, String>
                 changed = true;
             }
         }
-        statuses.push(ProviderStatus { id: p.id, online, models });
+        statuses.push(ProviderStatus { id: p.id, online, models, loaded });
     }
     Ok(ProbeResult { statuses, changed })
 }
 
-/// The model's context window: set by the user, remembered, or asked of the server.
+/// The model's context window: set by the user, else asked of the server
+/// (each time: servers reload models with other sizes), else the last answer.
 #[tauri::command]
-pub async fn model_context(core: CoreState<'_>, provider_id: String, model: String) -> Result<Option<u64>, String> {
+pub async fn model_context(app: AppHandle, core: CoreState<'_>, provider_id: String, model: String) -> Result<Option<u64>, String> {
     let Some(p) = core.db.provider(&provider_id)? else { return Ok(None) };
-    if let Some(n) = p.contexts.get(&model) {
-        return Ok(Some(*n));
-    }
-    let key = secrets::key(&p.id);
-    let found = llm::detect_context(&p.base_url, key.as_deref(), &model).await;
-    if let Some(n) = found {
-        // Read again: the user may have edited the provider meanwhile.
-        if let Some(mut fresh) = core.db.provider(&provider_id)? {
-            fresh.contexts.insert(model, n);
-            core.db.save_provider(&fresh)?;
-        }
-    }
-    Ok(found)
+    Ok(crate::chat::fresh_context(&app, &p, &model).await)
 }
 
 /// What a model takes besides text: `caps` is what Relay goes by (detected or

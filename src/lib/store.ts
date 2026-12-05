@@ -737,13 +737,17 @@ export const useStore = create<State>((set, get) => ({
   },
 
   ensureContext(ref) {
+    // Asked again each time (the server may have reloaded the model with
+    // another size); the last answer shows meanwhile.
     const key = `${ref.providerId}/${ref.model}`;
-    if (key in get().contexts) return;
-    set((s) => ({ contexts: { ...s.contexts, [key]: null } }));
+    if (asking.has(key)) return;
+    asking.add(key);
+    if (!(key in get().contexts)) set((s) => ({ contexts: { ...s.contexts, [key]: null } }));
     void api
       .modelContext(ref.providerId, ref.model)
-      .then((n) => set((s) => ({ contexts: { ...s.contexts, [key]: n } })))
-      .catch(() => {});
+      .then((n) => set((s) => ({ contexts: { ...s.contexts, [key]: n ?? s.contexts[key] ?? null } })))
+      .catch(() => {})
+      .finally(() => asking.delete(key));
   },
 
   toast(text, action) {
@@ -802,15 +806,19 @@ export function providerModels(p: Provider): string[] {
 }
 
 /** A model that can't answer right now: its server didn't respond at the last
- *  check, or no longer lists it. Unknown counts as available. */
+ *  check, no longer lists it, or (LM Studio, Ollama: they list every model
+ *  they have) hasn't loaded it. Unknown counts as available. */
 export function isOffline(p: Provider, model: string, online: Record<string, ProviderStatus>): boolean {
   const st = online[p.id];
   if (!st) return false;
   if (!st.online) return true;
+  if (st.loaded && !st.loaded.includes(model)) return true;
   return !!st.models && st.models.length > 0 && !st.models.includes(model);
 }
 
 let lastProbe = 0;
+/** Context windows being asked of their servers (`ensureContext`). */
+const asking = new Set<string>();
 
 function valid(ref: ModelRef | null | undefined, providers: Provider[]): ref is ModelRef {
   return !!ref && providers.some((p) => p.id === ref.providerId);

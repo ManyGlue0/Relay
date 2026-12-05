@@ -58,6 +58,9 @@ export default function App() {
       on("skills-changed", () => void useStore.getState().refreshSkills()),
       on("agent-blocked", () => useStore.setState((s) => ({ blockedSeq: s.blockedSeq + 1 }))),
       on<{ chatId: string; waiting: boolean }>("chat-waiting", (w) => useStore.setState((s) => ({ waiting: { ...s.waiting, [w.chatId]: w.waiting } }))),
+      on<{ providerId: string; model: string; context: number }>("model-context", (c) =>
+        useStore.setState((s) => ({ contexts: { ...s.contexts, [`${c.providerId}/${c.model}`]: c.context } })),
+      ),
       on<{ chatId: string; tokens: number }>("chat-context", (c) => useStore.setState((s) => ({ liveContext: { ...s.liveContext, [c.chatId]: c.tokens } }))),
       on<Message>("stream-end", (m) =>
         useStore.setState((s) => {

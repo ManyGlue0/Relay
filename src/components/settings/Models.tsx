@@ -401,7 +401,7 @@ function ProviderEditor({ provider }: { provider: Provider | null }) {
                     <span className="ctx-label">Context</span>
                     <NumberInput
                       value={contexts[m] ?? null}
-                      placeholder="Detect"
+                      placeholder={provider?.contextsFound[m] ? provider.contextsFound[m].toLocaleString("en-US") : "Detect"}
                       min={256}
                       max={10_000_000}
                       width={96}
@@ -450,13 +450,14 @@ function ProviderEditor({ provider }: { provider: Provider | null }) {
         </Row>
       </Group>
       {provider && <Abilities providerId={provider.id} models={allModels.filter((m) => showAll || custom.includes(m))} />}
-      {allModels.some((m) => provider?.contexts[m]) && (
+      {allModels.some((m) => provider?.contextsFound[m]) && (
         <p className="set-note">
           Detected so far:{" "}
           {allModels
-            .filter((m) => provider?.contexts[m])
-            .map((m) => `${shortModel(m)} ${compact(provider!.contexts[m])}`)
+            .filter((m) => provider?.contextsFound[m])
+            .map((m) => `${shortModel(m)} ${compact(provider!.contextsFound[m])}`)
             .join(", ")}
+          . Relay asks again before every request; a number typed above wins.
         </p>
       )}
 

@@ -51,9 +51,13 @@ pub struct Provider {
     /// "brand:openai", "lucide:cpu" or a small `data:image/…` URL. None: chosen from the address.
     #[serde(default)]
     pub icon: Option<String>,
-    /// Context window per model: detected from the server, or set by the user.
+    /// Context window per model, as the user set it (wins over the server's).
     #[serde(default)]
     pub contexts: HashMap<String, u64>,
+    /// Context window per model, as the server said last time it was asked
+    /// (before every request: servers reload models with other sizes).
+    #[serde(default)]
+    pub contexts_found: HashMap<String, u64>,
     /// What each model takes besides text, as the server said (detected once, then kept).
     #[serde(default)]
     pub caps: HashMap<String, Caps>,
@@ -334,6 +338,14 @@ CREATE INDEX checkpoint_files_hash ON checkpoint_files(hash);
 /// the session started (uncommitted changes in its repository).
 const SCHEMA_V9: &str = r#"
 ALTER TABLE chats ADD COLUMN start_note TEXT;
+"#;
+
+/// v10: detected context windows apart from the ones the user set. Until now
+/// both lived in `contexts` (and the editor saved detected ones back as set),
+/// so every value moves to `contexts_found`: a server's own answer replaces it.
+const SCHEMA_V10: &str = r#"
+ALTER TABLE providers ADD COLUMN contexts_found TEXT NOT NULL DEFAULT '{}';
+UPDATE providers SET contexts_found = contexts, contexts = '{}';
 "#;
 
 const SCHEMA_V7: &str = r#"
@@ -651,6 +663,9 @@ impl Db {
         if version < 9 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V9} PRAGMA user_version = 9; COMMIT;"))?;
         }
+        if version < 10 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"))?;
+        }
         // A reply that was streaming when Relay closed will never finish.
         conn.execute("UPDATE messages SET status = 'stopped' WHERE status = 'streaming'", [])?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -666,7 +681,7 @@ impl Db {
     pub fn providers(&self) -> Result<Vec<Provider>, String> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT id, name, base_url, models, models_at, custom_models, has_key, sort, contexts, show_all, icon, caps, caps_user, api
+                "SELECT id, name, base_url, models, models_at, custom_models, has_key, sort, contexts, show_all, icon, caps, caps_user, api, contexts_found
                  FROM providers ORDER BY sort, created_at",
             )?;
             let rows = st.query_map([], |r| {
@@ -685,6 +700,7 @@ impl Db {
                     caps: json_of(r.get(11)?),
                     caps_user: json_of(r.get(12)?),
                     api: r.get(13)?,
+                    contexts_found: json_of(r.get(14)?),
                 })
             })?;
             rows.collect()
@@ -698,11 +714,11 @@ impl Db {
     pub fn save_provider(&self, p: &Provider) -> Result<(), String> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO providers (id, name, base_url, models, models_at, custom_models, has_key, sort, created_at, contexts, show_all, icon, caps, caps_user, api)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                "INSERT INTO providers (id, name, base_url, models, models_at, custom_models, has_key, sort, created_at, contexts, show_all, icon, caps, caps_user, api, contexts_found)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(id) DO UPDATE SET name = ?2, base_url = ?3, models = ?4, models_at = ?5,
                     custom_models = ?6, has_key = ?7, sort = ?8, contexts = ?10, show_all = ?11, icon = ?12,
-                    caps = ?13, caps_user = ?14, api = ?15",
+                    caps = ?13, caps_user = ?14, api = ?15, contexts_found = ?16",
                 params![
                     p.id,
                     p.name,
@@ -718,10 +734,28 @@ impl Db {
                     p.icon,
                     text_of(&p.caps),
                     text_of(&p.caps_user),
-                    p.api
+                    p.api,
+                    text_of(&p.contexts_found)
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// Records what the server says a model's context is (read and written
+    /// under one lock: a reply's check mustn't undo an edit saved meanwhile).
+    /// True when it changed.
+    pub fn set_context_found(&self, id: &str, model: &str, n: u64) -> Result<bool, String> {
+        self.with(|c| {
+            let text: Option<String> = c.query_row("SELECT contexts_found FROM providers WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+            let Some(text) = text else { return Ok(false) };
+            let mut map: HashMap<String, u64> = json_of(text);
+            if map.get(model) == Some(&n) {
+                return Ok(false);
+            }
+            map.insert(model.to_string(), n);
+            c.execute("UPDATE providers SET contexts_found = ?2 WHERE id = ?1", params![id, text_of(&map)])?;
+            Ok(true)
         })
     }
 
@@ -1646,6 +1680,23 @@ mod tests {
         assert!(s.enabled && s.default_policy == "ask");
         db.save_mcp_server(&s).unwrap();
         assert_eq!(db.mcp_servers().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn detected_contexts_move_apart_from_the_users() {
+        let conn = Connection::open_in_memory().unwrap();
+        let v9 = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9].concat();
+        conn.execute_batch(&format!("{v9} PRAGMA user_version = 9;")).unwrap();
+        conn.execute("INSERT INTO providers (id, name, base_url, created_at, contexts) VALUES ('p', 'Local', 'http://x/v1', 1, '{\"m\":4096}')", []).unwrap();
+        let db = Db::init(conn).unwrap();
+        let p = db.provider("p").unwrap().unwrap();
+        assert!(p.contexts.is_empty());
+        assert_eq!(p.contexts_found.get("m"), Some(&4096));
+        // The server's new answer replaces it; the same answer changes nothing.
+        assert!(db.set_context_found("p", "m", 8192).unwrap());
+        assert!(!db.set_context_found("p", "m", 8192).unwrap());
+        assert!(!db.set_context_found("gone", "m", 8192).unwrap());
+        assert_eq!(db.provider("p").unwrap().unwrap().contexts_found.get("m"), Some(&8192));
     }
 
     #[test]

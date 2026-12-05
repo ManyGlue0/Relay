@@ -159,6 +159,71 @@ pub async fn probe(api: &str, base: &str, key: Option<&str>) -> (bool, Option<Ve
     }
 }
 
+/// What kind of local server answers at an address, for `loaded_models`.
+#[derive(Clone, Copy, PartialEq)]
+enum Loader {
+    LmStudio,
+    Ollama,
+    Neither,
+}
+
+/// The models a server that loads them on demand has loaded right now: LM
+/// Studio (`/api/v1/models`' `loaded_instances`, or `/api/v0/models`' `state`)
+/// and Ollama (`/api/ps`). Both list every model they have as available, so
+/// the picker goes by this instead. None: not such a server (remembered per
+/// address once it answered), or it didn't say.
+pub async fn loaded_models(base: &str, key: Option<&str>) -> Option<Vec<String>> {
+    static KINDS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Loader>>> = OnceLock::new();
+    let kinds = KINDS.get_or_init(Default::default);
+    let root = root_of(base);
+    let known = kinds.lock().unwrap().get(&root).copied();
+    if known == Some(Loader::Neither) {
+        return None;
+    }
+    if known != Some(Loader::Ollama) {
+        if let Some(v) = get_json(format!("{root}/api/v1/models"), key).await {
+            if let Some(list) = v.get("models").and_then(Value::as_array).filter(|l| l.iter().any(|m| m.get("loaded_instances").is_some())) {
+                kinds.lock().unwrap().insert(root, Loader::LmStudio);
+                return Some(
+                    list.iter()
+                        .flat_map(|m| m.get("loaded_instances").and_then(Value::as_array).cloned().unwrap_or_default())
+                        .filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect(),
+                );
+            }
+        }
+        if let Some(v) = get_json(format!("{root}/api/v0/models"), key).await {
+            if let Some(list) = v.get("data").and_then(Value::as_array).filter(|l| l.iter().any(|m| m.get("state").is_some())) {
+                kinds.lock().unwrap().insert(root, Loader::LmStudio);
+                return Some(
+                    list.iter()
+                        .filter(|m| m.get("state").and_then(Value::as_str) == Some("loaded"))
+                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect(),
+                );
+            }
+        }
+    }
+    if known != Some(Loader::LmStudio) {
+        if let Some(v) = get_json(format!("{root}/api/ps"), key).await {
+            if let Some(list) = v.get("models").and_then(Value::as_array) {
+                kinds.lock().unwrap().insert(root, Loader::Ollama);
+                return Some(
+                    list.iter()
+                        .flat_map(|m| [m.get("name"), m.get("model")])
+                        .filter_map(|n| n.and_then(Value::as_str).map(str::to_string))
+                        .collect(),
+                );
+            }
+        }
+    }
+    // It answered the list but none of these: not a loading server.
+    if known.is_none() {
+        kinds.lock().unwrap().insert(root, Loader::Neither);
+    }
+    None
+}
+
 async fn models_of(api: &str, base: &str, key: Option<&str>, timeout: Duration) -> Result<Vec<String>, ListError> {
     let mut req = request(reqwest::Method::GET, base, "/models", key);
     // Servers that copy the Messages API take its headers for the list too.
@@ -580,18 +645,44 @@ async fn get_json(url: String, key: Option<&str>) -> Option<Value> {
     crate::limits::json(resp, crate::limits::MAX_JSON).await.ok()
 }
 
-/// Asks the server how much context `model` has, the ways the common servers
-/// tell: the model list (vLLM, OpenRouter, llama.cpp), llama.cpp's `/props`,
-/// LM Studio's `/api/v0/models`, and Ollama's `/api/show`.
+/// Asks the server how much context `model` has. Asked before every request
+/// (servers reload models with other sizes), so answers are kept a moment: 5
+/// seconds, or a minute when the server said nothing (no request waits on
+/// four probes that will fail again).
 pub async fn detect_context(base: &str, key: Option<&str>, model: &str) -> Option<u64> {
+    type Seen = std::collections::HashMap<String, (std::time::Instant, Option<u64>)>;
+    static SEEN: OnceLock<std::sync::Mutex<Seen>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let id = format!("{}
+{model}", normalize_base(base));
+    if let Some((at, n)) = seen.lock().unwrap().get(&id) {
+        let keep = if n.is_some() { Duration::from_secs(5) } else { Duration::from_secs(60) };
+        if at.elapsed() < keep {
+            return *n;
+        }
+    }
+    let n = ask_context(base, key, model).await;
+    let mut seen = seen.lock().unwrap();
+    seen.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+    seen.insert(id, (std::time::Instant::now(), n));
+    n
+}
+
+/// The ways the common servers tell, the size the model runs with first: the
+/// model list (vLLM, OpenRouter), llama.cpp's `/props`, LM Studio's
+/// `/api/v1/models` and `/api/v0/models` (the loaded size), Ollama's `/api/ps` (running) and
+/// `/api/show`; last, the size a model was trained for (llama.cpp's list).
+async fn ask_context(base: &str, key: Option<&str>, model: &str) -> Option<u64> {
+    let mut trained = None;
     if let Some(v) = get_json(format!("{}/models", normalize_base(base)), key).await {
         let list = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
         if let Some(m) = list.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model)) {
-            for path in ["/context_length", "/max_input_tokens", "/max_model_len", "/max_context_length", "/context_window", "/meta/n_ctx", "/meta/n_ctx_train", "/top_provider/context_length"] {
+            for path in ["/context_length", "/max_input_tokens", "/max_model_len", "/max_context_length", "/context_window", "/meta/n_ctx", "/top_provider/context_length"] {
                 if let Some(n) = as_ctx(m.pointer(path)) {
                     return Some(n);
                 }
             }
+            trained = as_ctx(m.pointer("/meta/n_ctx_train"));
         }
     }
     let root = root_of(base);
@@ -600,8 +691,23 @@ pub async fn detect_context(base: &str, key: Option<&str>, model: &str) -> Optio
             return Some(n);
         }
     }
+    // LM Studio: the size a loaded instance runs with, else what the model could do.
+    if let Some(v) = get_json(format!("{root}/api/v1/models"), key).await {
+        let instances = v.get("models").and_then(Value::as_array).into_iter().flatten().flat_map(|m| m.get("loaded_instances").and_then(Value::as_array).into_iter().flatten());
+        if let Some(n) = instances.filter(|i| i.get("id").and_then(Value::as_str) == Some(model)).find_map(|i| as_ctx(i.pointer("/config/context_length"))) {
+            return Some(n);
+        }
+    }
     if let Some(v) = get_json(format!("{root}/api/v0/models/{model}"), key).await {
         if let Some(n) = as_ctx(v.get("loaded_context_length")).or_else(|| as_ctx(v.get("max_context_length"))) {
+            return Some(n);
+        }
+    }
+    if let Some(v) = get_json(format!("{root}/api/ps"), key).await {
+        let running = v.get("models").and_then(Value::as_array).and_then(|l| {
+            l.iter().find(|m| [m.get("name"), m.get("model")].iter().any(|n| n.and_then(|v| v.as_str()) == Some(model)))
+        });
+        if let Some(n) = running.and_then(|m| as_ctx(m.get("context_length"))) {
             return Some(n);
         }
     }
@@ -610,9 +716,10 @@ pub async fn detect_context(base: &str, key: Option<&str>, model: &str) -> Optio
         show = show.bearer_auth(k);
     }
     let v = match show.send().await {
-        Ok(r) if r.status().is_success() => crate::limits::json(r, crate::limits::MAX_JSON).await.ok()?,
-        _ => return None,
+        Ok(r) if r.status().is_success() => crate::limits::json(r, crate::limits::MAX_JSON).await.ok(),
+        _ => None,
     };
+    let Some(v) = v else { return trained };
     // A num_ctx the user set wins over what the model could do.
     let set = v.get("parameters").and_then(Value::as_str).and_then(|p| {
         p.lines().find_map(|l| l.trim().strip_prefix("num_ctx").and_then(|n| n.trim().parse::<u64>().ok()))
@@ -623,6 +730,7 @@ pub async fn detect_context(base: &str, key: Option<&str>, model: &str) -> Optio
     v.get("model_info")
         .and_then(Value::as_object)
         .and_then(|info| info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| as_ctx(Some(v))))
+        .or(trained)
 }
 
 // ---- what a model takes ---------------------------------------------------------------
@@ -1034,5 +1142,17 @@ mod tests {
         for f in ["continue_final_message", "add_generation_prompt"] {
             assert!(OPTIONAL_FIELDS.contains(&f));
         }
+    }
+
+    /// Hits the network: `cargo test live_post_quantum -- --ignored --nocapture`.
+    /// Cloudflare's trace says which key exchange the connection used.
+    #[tokio::test]
+    #[ignore]
+    async fn live_post_quantum() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let text = client().get("https://pq.cloudflareresearch.com/cdn-cgi/trace").send().await.unwrap().text().await.unwrap();
+        let kex = text.lines().find(|l| l.starts_with("kex=")).unwrap_or("kex=?");
+        println!("{kex}");
+        assert_eq!(kex, "kex=X25519MLKEM768");
     }
 }

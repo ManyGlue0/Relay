@@ -2,7 +2,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api, on, type ChatSummary, type McpStatus, type Message, type StreamDelta } from "./lib/api";
-import { handleEscape, useDark, useStore } from "./lib/store";
+import { startPage } from "./lib/page";
+import { comeBack, handleEscape, toKeep, useDark, useStore } from "./lib/store";
 import { ChatView } from "./components/ChatView";
 import { FilesPanel } from "./components/FilesPanel";
 import { SettingsPage } from "./components/settings/SettingsPage";
@@ -30,7 +31,6 @@ export default function App() {
 
   // ---- boot + backend events ----
   useEffect(() => {
-    void useStore.getState().init();
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onMedia = () => useStore.setState({ systemDark: media.matches });
     media.addEventListener("change", onMedia);
@@ -74,6 +74,8 @@ export default function App() {
         if (to === "new") useStore.getState().newChat();
       }),
     ];
+
+    void startPage({ start: comeBack, rest: toKeep });
 
     return () => {
       offs.forEach((off) => off());

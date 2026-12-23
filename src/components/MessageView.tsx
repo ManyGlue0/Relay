@@ -24,7 +24,7 @@ import {
 import { memo, useEffect, useRef, useState } from "react";
 import { AGENT_SERVER, HOSTED_SERVER, partsOf, SKILLS_SERVER, WEB_SERVER, type Message, type Part } from "../lib/api";
 import { spring } from "../lib/motion";
-import { shortModel, useActiveModel, useStore } from "../lib/store";
+import { openEdits, shortModel, useActiveModel, useStore } from "../lib/store";
 import { revealed } from "../lib/reveal";
 import { duration, fullTime, seconds, sentAgo, useNow } from "../lib/time";
 import { AgentToolCard } from "./AgentCards";
@@ -66,6 +66,13 @@ function EditBox({ message, onDone }: { message: Message; onDone: () => void }) 
   const [kept, setKept] = useState(() => message.attachments ?? []);
   const sendKey = useStore((s) => s.settings?.sendKey ?? "enter");
   const [saving, setSaving] = useState(false);
+  // What's typed here lives only on this page: it isn't unloaded meanwhile.
+  useEffect(() => {
+    openEdits.count++;
+    return () => {
+      openEdits.count--;
+    };
+  }, []);
   const empty = !text.trim() && kept.length === 0;
   const submit = async () => {
     if (empty || saving) return;

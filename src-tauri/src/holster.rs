@@ -28,7 +28,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::settings::write_if_changed;
 use crate::Core;
@@ -282,7 +282,7 @@ fn open_chat(app: &AppHandle, chat_id: String) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         crate::window::show(&handle);
-        let _ = handle.emit("open-chat", chat_id);
+        crate::window::tell(&handle, "open-chat", chat_id);
     });
 }
 
@@ -359,6 +359,7 @@ async fn serve(app: AppHandle) -> std::io::Result<u16> {
     };
     let port = listener.local_addr()?.port();
     let card_app = app.clone();
+    let wake_app = app.clone();
     let router = Router::new()
         .route("/holster/health", get(|| async { "ok" }))
         .route(
@@ -389,6 +390,16 @@ async fn serve(app: AppHandle) -> std::io::Result<u16> {
                         _ => StatusCode::BAD_REQUEST,
                     }
                 }
+            }),
+        )
+        .route(
+            "/holster/wake",
+            post(move || {
+                // The cursor is on the tile: load the window before the click.
+                if let Some(page) = wake_app.try_state::<Arc<crate::page::Page>>().map(|p| p.inner().clone()) {
+                    std::thread::spawn(move || page.wake());
+                }
+                async { StatusCode::NO_CONTENT }
             }),
         )
         .fallback(|| async { (StatusCode::NOT_FOUND, "Not found") })

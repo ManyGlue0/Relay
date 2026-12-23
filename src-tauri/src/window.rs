@@ -11,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::page::Page;
 use crate::settings::{Prefs, WindowBounds};
 use crate::Core;
 
@@ -105,7 +106,34 @@ pub fn save_bounds(app: &AppHandle) {
     }
 }
 
+/// Shows the window, building it first if its page was unloaded (page.rs).
 pub fn show(app: &AppHandle) {
+    let Some(page) = app.try_state::<Arc<Page>>() else { return };
+    let app = app.clone();
+    page.with(move || show_now(&app));
+}
+
+/// An event for the page, kept for it while it's unloaded.
+pub fn tell(app: &AppHandle, event: &str, payload: impl serde::Serialize) {
+    if let Some(page) = app.try_state::<Arc<Page>>() {
+        page.tell(event, payload);
+    }
+}
+
+/// Nobody can see the window: it's in the tray (not just minimized).
+pub fn is_hidden() -> bool {
+    match MAIN.load(Ordering::SeqCst) {
+        0 => true,
+        h => unsafe { IsWindowVisible(h as HWND) == 0 },
+    }
+}
+
+/// The window is about to be destroyed.
+pub fn detach() {
+    MAIN.store(0, Ordering::SeqCst);
+}
+
+fn show_now(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
     let first = !w.is_visible().unwrap_or(false);
     let _ = w.show();
@@ -135,6 +163,9 @@ pub fn hide(app: &AppHandle) {
         let _ = w.hide();
     }
     set_focused(false);
+    if let Some(page) = app.try_state::<Arc<Page>>() {
+        page.rest();
+    }
 }
 
 pub fn toggle(app: &AppHandle) {

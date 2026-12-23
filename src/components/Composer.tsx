@@ -6,14 +6,13 @@ import { api, errorText, type AgentMode } from "../lib/api";
 import { folderName, useFolderInfo } from "../lib/folder";
 import { clock, micError, record, type Recording } from "../lib/media";
 import { spring } from "../lib/motion";
-import { compact, draftKeyOf, shortModel, useActiveModel, useChatOptions, useEscape, useStore, viewOf, type DraftFile } from "../lib/store";
+import { compact, draftKeyOf, drafts, recordingNow, shortModel, useActiveModel, useChatOptions, useEscape, useStore, viewOf, type DraftFile } from "../lib/store";
 import { AttachmentTray } from "./Attachments";
 import { ModelEffortPicker } from "./ModelPicker";
 import { MenuItem, MenuSeparator, Popover, SubmenuItem, SwitchItem, anchorFrom, type Anchor } from "./ui";
 
-/** Drafts survive switching chats (per chat, for this session). */
-const drafts = new Map<string, string>();
 const NO_FILES: DraftFile[] = [];
+recordingNow.check = () => live !== null;
 /** Voice messages stop by themselves after this long. */
 const MAX_RECORDING = 10 * 60;
 

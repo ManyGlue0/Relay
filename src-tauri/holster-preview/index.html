@@ -247,7 +247,11 @@
       addEventListener("message", (e) => {
         if (e.data?.holster === "theme") setTheme(e.data.value);
         if (e.data?.holster === "status") setRunning(e.data.running);
-        if (e.data?.holster === "show") refresh();
+        if (e.data?.holster === "show") {
+          refresh();
+          // A click is likely next: have the window loaded by then.
+          if (running && state?.port) fetch(`http://127.0.0.1:${state.port}/holster/wake`, { method: "POST", mode: "no-cors" }).catch(() => {});
+        }
       });
     </script>
   </body>

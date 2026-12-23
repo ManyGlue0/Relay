@@ -27,6 +27,7 @@ import {
   type ToolDecision,
 } from "./api";
 import { prepare } from "./media";
+import { playing, type Rest } from "./page";
 
 export type SettingsSection = "general" | "you" | "models" | "presets" | "tools" | "skills" | "agent" | "stats" | "about";
 
@@ -927,4 +928,67 @@ export function handleEscape(): boolean {
   if (!top) return false;
   top();
   return true;
+}
+
+// ---- unloading (see page.ts) ---------------------------------------------------------
+
+/** What's typed in the composer, per chat (for this session). */
+export const drafts = new Map<string, string>();
+/** Whether a voice message is being recorded (the composer says). */
+export const recordingNow = { check: () => false as boolean };
+/** Messages being edited. */
+export const openEdits = { count: 0 };
+
+interface Kept {
+  currentId: string | null;
+  lastOpen: Record<ChatKind, string | null>;
+  drafts: [string, string][];
+  files: Record<string, DraftFile[]>;
+  draftModel: ModelRef | null;
+  draftOptions: ChatOptions;
+  filesPanel: boolean;
+  todoFolded: Record<string, boolean>;
+}
+
+/** What an unloaded page needs to come back as it was, or busy: a reply under
+ *  way, something waiting for the user, a recording, a file being prepared,
+ *  a message being edited. */
+export function toKeep(): Rest {
+  const s = useStore.getState();
+  const files = Object.values(s.files).flat();
+  const busy =
+    !s.loaded ||
+    s.settingsOpen ||
+    Object.keys(s.streaming).length > 0 ||
+    Object.values(s.waiting).some(Boolean) ||
+    files.some((f) => !f.ready) ||
+    openEdits.count > 0 ||
+    recordingNow.check() ||
+    playing();
+  if (busy) return { busy: true };
+  const kept: Kept = {
+    currentId: s.currentId,
+    lastOpen: { ...lastOpen },
+    drafts: [...drafts],
+    files: s.files,
+    draftModel: s.draftModel,
+    draftOptions: s.draftOptions,
+    filesPanel: s.filesPanel,
+    todoFolded: s.todoFolded,
+  };
+  return { state: kept };
+}
+
+export async function comeBack(state: unknown): Promise<void> {
+  const kept = state as Kept | null;
+  // Before the composer is there: it reads its draft when it appears.
+  if (kept) {
+    for (const [key, text] of kept.drafts) drafts.set(key, text);
+    Object.assign(lastOpen, kept.lastOpen);
+  }
+  await useStore.getState().init();
+  if (!kept) return;
+  const { files, draftModel, draftOptions, filesPanel, todoFolded } = kept;
+  useStore.setState({ files, draftModel, draftOptions, filesPanel, todoFolded });
+  if (kept.currentId && useStore.getState().chats.some((c) => c.id === kept.currentId)) await useStore.getState().openChat(kept.currentId);
 }

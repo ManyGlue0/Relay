@@ -9,6 +9,7 @@ mod limits;
 mod llm;
 mod mcp;
 mod secrets;
+mod page;
 mod settings;
 mod skills;
 mod taskbar;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::settings::{Prefs, Settings};
@@ -62,6 +63,44 @@ pub fn quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// The window comes and goes (see page.rs): built at startup and whenever
+/// it's needed again.
+fn main_page(app: &AppHandle, prefs: &Arc<Prefs>) -> Arc<page::Page> {
+    let prefs = prefs.clone();
+    page::Page::new(
+        app,
+        page::Config {
+            label: "main",
+            build: Box::new(build_main_window),
+            attach: Box::new(move |window| prepare_window(window, &prefs)),
+            detach: Box::new(|| window::detach()),
+            hidden: Box::new(window::is_hidden),
+            ask: true,
+        },
+    )
+}
+
+fn prepare_window(window: &tauri::WebviewWindow, prefs: &Prefs) {
+    let app = window.app_handle();
+    window::install(app, prefs);
+    let events_app = app.clone();
+    let events_window = window.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let quit_on_close = events_app.try_state::<Arc<Core>>().is_some_and(|c| c.prefs.get().close_action == "quit");
+            if quit_on_close {
+                quit(&events_app);
+            } else {
+                window::hide(&events_app);
+            }
+        }
+        WindowEvent::Focused(on) => window::set_focused(*on),
+        WindowEvent::ThemeChanged(_) => window::apply_material(&events_window),
+        _ => {}
+    });
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Relay", true, None::<&str>)?;
     let new_chat = MenuItem::with_id(app, "new", "New chat", true, None::<&str>)?;
@@ -78,11 +117,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "open" => window::show(app),
             "new" => {
                 window::show(app);
-                let _ = app.emit("navigate", "new");
+                window::tell(app, "navigate", "new");
             }
             "settings" => {
                 window::show(app);
-                let _ = app.emit("navigate", "settings");
+                window::tell(app, "navigate", "settings");
             }
             "quit" => quit(app),
             _ => {}
@@ -100,9 +139,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 /// go: it never leaves the app (`is_app_url`), and it never opens windows of
 /// its own (a middle-click or "Open link in new window" on a link a model
 /// wrote). Web links go to the browser instead.
-fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
+fn build_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main").cloned() else {
-        return Ok(());
+        return Err(tauri::Error::WindowNotFound);
     };
     let (popups, navigations) = (app.clone(), app.clone());
     tauri::WebviewWindowBuilder::from_config(app, &config)?
@@ -117,8 +156,7 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
             }
             ok
         })
-        .build()?;
-    Ok(())
+        .build()
 }
 
 /// Relay's own pages: the bundled app (or, in dev builds, Vite on localhost).
@@ -211,24 +249,10 @@ pub fn run() {
             }
 
             build_main_window(&handle)?;
-            window::install(&handle, &prefs);
-            let main = app.get_webview_window("main").expect("main window");
-            let events_app = handle.clone();
-            let events_window = main.clone();
-            main.on_window_event(move |event| match event {
-                WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    let quit_on_close = events_app.try_state::<Arc<Core>>().is_some_and(|c| c.prefs.get().close_action == "quit");
-                    if quit_on_close {
-                        quit(&events_app);
-                    } else {
-                        window::hide(&events_app);
-                    }
-                }
-                WindowEvent::Focused(on) => window::set_focused(*on),
-                WindowEvent::ThemeChanged(_) => window::apply_material(&events_window),
-                _ => {}
-            });
+
+            let page = main_page(&handle, &prefs);
+            app.manage(page.clone());
+            page.adopt(&app.get_webview_window("main").expect("main window"));
 
             build_tray(&handle)?;
             // Relay Dev (tauri.dev.json) runs beside the installed Relay and
@@ -243,6 +267,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            page::page_state,
+            page::page_ready,
+            page::page_answer,
             commands::app_info,
             commands::update_check,
             commands::update_install,
@@ -331,11 +358,17 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Relay")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                if let Some(core) = app.try_state::<Arc<Core>>() {
-                    core.mcp.shutdown();
-                    agent::psparse::stop();
+            match event {
+                // No window left only means the page is unloaded. Quitting (the
+                // tray) comes with an exit code.
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+                tauri::RunEvent::Exit => {
+                    if let Some(core) = app.try_state::<Arc<Core>>() {
+                        core.mcp.shutdown();
+                        agent::psparse::stop();
+                    }
                 }
+                _ => {}
             }
         });
 }

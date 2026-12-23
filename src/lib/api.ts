@@ -1,6 +1,7 @@
 import type { Reveal } from "./reveal";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { registered } from "./page";
 
 export type Theme = "system" | "light" | "dark";
 export type Effort = "off" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -642,7 +643,7 @@ export const api = {
 
 /** Subscribes to a backend event; returns the unsubscribe function. */
 export function on<T>(event: string, handler: (payload: T) => void): () => void {
-  const p = listen<T>(event, (e) => handler(e.payload));
+  const p = registered(listen<T>(event, (e) => handler(e.payload)));
   return () => void p.then((un) => un());
 }
 

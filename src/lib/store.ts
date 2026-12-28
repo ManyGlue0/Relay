@@ -623,8 +623,8 @@ export const useStore = create<State>((set, get) => ({
       get().toast(what ? `Restored: ${what}` : "Already as it was", {
         label: "Undo",
         run: () =>
-          void api
-            .restore(chatId, r.undo)
+          void stopped(chatId)
+            .then(() => api.restore(chatId, r.undo))
             .then(() => get().toast("Undone"))
             .catch((e) => get().toast(errorText(e))),
       });
@@ -851,6 +851,15 @@ async function filesFirst(chat: Chat, messageId: string): Promise<boolean> {
   useStore.setState({ askBack: null });
   if (answer === "back") await st.restoreTo(checkpoint);
   return answer !== "cancel";
+}
+
+/** Undoing a restore after Retry: the new answer is already at work in the
+ *  folder, so it's stopped first (files can't go back under it). */
+async function stopped(chatId: string) {
+  for (let i = 0; i < 100 && (await api.streamingChats()).includes(chatId); i++) {
+    if (i === 0) await api.stop(chatId);
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 let tempSeq = 0;

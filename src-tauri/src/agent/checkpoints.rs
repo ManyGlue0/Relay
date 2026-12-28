@@ -161,6 +161,30 @@ pub struct Restored {
     pub undo: i64,
 }
 
+/// What a restore would do now: files it would write back, and files made
+/// since that it would remove.
+pub fn preview(st: &Store, folder: &Path, checkpoint: i64) -> Result<(Vec<String>, Vec<String>), String> {
+    let info = st.db.checkpoint(checkpoint)?.ok_or("That checkpoint no longer exists")?;
+    if info.folder != folder_id(folder) || !info.restorable {
+        return Err("Those changes can no longer be undone: their checkpoint was pruned to save space".into());
+    }
+    let target = st.db.checkpoint_files(checkpoint)?;
+    let now = scan(folder, st.cap);
+    let have: HashMap<&str, (u64, i64)> = now.files.iter().map(|(p, s, m)| (p.as_str(), (*s, *m))).collect();
+    let wanted: HashSet<&str> = target.iter().map(|r| r.path.as_str()).collect();
+    let back = target
+        .iter()
+        .filter(|r| match have.get(r.path.as_str()) {
+            Some((size, mtime)) if *size == r.size => *mtime != r.mtime && hash_file(&folder.join(&r.path)).map_or(true, |(h, _)| h != r.hash),
+            // Too big now to be in the scan, or gone, or another size.
+            _ => true,
+        })
+        .map(|r| r.path.clone())
+        .collect();
+    let gone = now.files.iter().filter(|(p, _, _)| !wanted.contains(p.as_str())).map(|(p, _, _)| p.clone()).collect();
+    Ok((back, gone))
+}
+
 /// Makes the folder's protected files match a checkpoint: changed files go
 /// back, deleted ones return, files created since are removed. Skipped
 /// folders and big files are left alone. A checkpoint is taken first, so the

@@ -45,7 +45,8 @@ pub enum Part {
         tool: String,
         /// The arguments as the model wrote them (JSON text).
         arguments: String,
-        /// "approval" | "running" | "done" | "error" | "denied"
+        /// "writing" (the model is still writing the call) | "queued" |
+        /// "approval" | "question" | "running" | "done" | "error" | "denied" | "blocked"
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<String>,
@@ -54,6 +55,15 @@ pub enum Part {
         /// What the card shows besides the result (an agent tool's diff, a count).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<Value>,
+    },
+    /// A message the user sent while the agent worked, where the model read it.
+    User {
+        id: String,
+        text: String,
+        /// When it was sent (Unix ms).
+        at: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Attachment>,
     },
 }
 
@@ -69,6 +79,10 @@ enum Op {
     /// Drops the last `chars` characters of the last part of this kind (a
     /// loop's repeats).
     Trim { kind: &'static str, chars: usize },
+    /// The user's message reached the model.
+    User { part: Part },
+    /// A tool call that never ran goes (the reply was cut while the model wrote it).
+    Drop { id: String },
 }
 
 fn apply(parts: &mut Vec<Part>, op: &Op) {
@@ -90,6 +104,8 @@ fn apply(parts: &mut Vec<Part>, op: &Op) {
                 *slot = Some(*ms);
             }
         }
+        Op::User { part } => parts.push(part.clone()),
+        Op::Drop { id } => parts.retain(|p| !matches!(p, Part::Tool { id: i, .. } if i == id)),
         Op::Trim { kind, chars } => {
             let last = parts.iter_mut().rev().find_map(|p| match (p, *kind) {
                 (Part::Text { text }, "text") | (Part::Reasoning { text, .. }, "reasoning") => Some(text),
@@ -171,7 +187,26 @@ struct Live {
     /// it, so the UI can tell which batches it already has.
     seq: u64,
     approvals: HashMap<String, oneshot::Sender<String>>,
+    /// Messages sent while the agent works: the model gets them after the
+    /// current step.
+    inbox: Vec<Steer>,
 }
+
+/// A message sent while the agent works.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Steer {
+    pub id: String,
+    pub text: String,
+    pub at: i64,
+    pub files: Vec<Attachment>,
+}
+
+/// The answer an approval or a question gets when the user sends a message instead.
+const STEERED: &str = "steer";
+const DECLINED: &str = "The user declined this tool call.";
+const DECLINED_BY_MESSAGE: &str = "The user declined this step and sent a message instead: read it, then decide what to do.";
+const SKIPPED: &str = "Not run: the user sent a message before this step. Read it, then decide what to do.";
 
 #[derive(Default)]
 pub struct Streams {
@@ -193,13 +228,44 @@ impl Streams {
     /// a reply that goes on).
     fn start(&self, message_id: &str, chat_id: &str, parts: Vec<Part>) -> CancellationToken {
         let token = CancellationToken::new();
-        let live = Live { chat_id: chat_id.to_string(), token: token.clone(), parts, seq: 0, approvals: HashMap::new() };
+        let live = Live { chat_id: chat_id.to_string(), token: token.clone(), parts, seq: 0, approvals: HashMap::new(), inbox: Vec::new() };
         self.running.lock().unwrap().insert(message_id.to_string(), live);
         token
     }
 
-    fn end(&self, message_id: &str) {
-        self.running.lock().unwrap().remove(message_id);
+    /// The reply is over. Returns the messages the model never got.
+    fn end(&self, message_id: &str) -> Vec<Steer> {
+        self.running.lock().unwrap().remove(message_id).map(|l| l.inbox).unwrap_or_default()
+    }
+
+    /// Hands the running reply a message. A step waiting for the user's OK (or
+    /// a question) is answered by it. False: no reply is running any more.
+    pub fn steer(&self, chat_id: &str, steer: Steer) -> bool {
+        let mut running = self.running.lock().unwrap();
+        let Some(live) = running.values_mut().find(|l| l.chat_id == chat_id && !l.token.is_cancelled()) else { return false };
+        live.inbox.push(steer);
+        for (_, tx) in live.approvals.drain() {
+            let _ = tx.send(STEERED.into());
+        }
+        true
+    }
+
+    /// Takes a message back before the model got it.
+    pub fn unsteer(&self, chat_id: &str, id: &str) -> bool {
+        let mut running = self.running.lock().unwrap();
+        running.values_mut().filter(|l| l.chat_id == chat_id).any(|l| {
+            let n = l.inbox.len();
+            l.inbox.retain(|s| s.id != id);
+            l.inbox.len() < n
+        })
+    }
+
+    fn steered(&self, message_id: &str) -> bool {
+        self.running.lock().unwrap().get(message_id).is_some_and(|l| !l.inbox.is_empty())
+    }
+
+    fn take_inbox(&self, message_id: &str) -> Vec<Steer> {
+        self.running.lock().unwrap().get_mut(message_id).map(|l| std::mem::take(&mut l.inbox)).unwrap_or_default()
     }
 
     pub fn stop_chat(&self, chat_id: &str) {
@@ -388,12 +454,12 @@ fn format_time(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> Strin
 /// Each user message starts with this: when it was sent. Old messages keep
 /// their stamp, so the start of the conversation never changes between
 /// requests and servers can reuse their prompt cache.
-fn stamped(m: &Message) -> String {
-    let when = local_time(m.created_at);
+fn stamped(text: &str, at: i64) -> String {
+    let when = local_time(at);
     if when.is_empty() {
-        m.content.clone()
+        text.to_string()
     } else {
-        format!("[{when}]\n{}", m.content)
+        format!("[{when}]\n{text}")
     }
 }
 
@@ -425,6 +491,7 @@ pub fn system_prompt(core: &Core, preset: Option<&Preset>, chat_prompt: &str) ->
 }
 
 /// Where attachments are, and what the model takes of them.
+#[derive(Clone)]
 struct Files {
     root: std::path::PathBuf,
     caps: Caps,
@@ -457,21 +524,25 @@ fn text_part(t: impl Into<String>) -> Value {
 /// was (so earlier messages never change, and the prompt cache holds). With
 /// files: the time, the files, then the text.
 fn user_message(m: &Message, opts: History) -> Value {
-    let content = if opts.stamps { stamped(m) } else { m.content.clone() };
-    if m.attachments.is_empty() {
+    user_content(&m.content, m.created_at, &m.attachments, opts)
+}
+
+fn user_content(typed: &str, at: i64, files: &[Attachment], opts: History) -> Value {
+    let content = if opts.stamps { stamped(typed, at) } else { typed.to_string() };
+    if files.is_empty() {
         return json!({ "role": "user", "content": content });
     }
     let mut parts = Vec::new();
-    let when = if opts.stamps { local_time(m.created_at) } else { String::new() };
+    let when = if opts.stamps { local_time(at) } else { String::new() };
     if !when.is_empty() {
         parts.push(text_part(format!("[{when}]")));
     }
     match opts.files {
-        Some(f) => parts.extend(attachments::content_parts(&f.root, &m.attachments, f.caps)),
-        None => parts.push(text_part(format!("[Attached: {}]", attachments::describe(&m.attachments)))),
+        Some(f) => parts.extend(attachments::content_parts(&f.root, files, f.caps)),
+        None => parts.push(text_part(format!("[Attached: {}]", attachments::describe(files)))),
     }
-    if !m.content.trim().is_empty() {
-        parts.push(text_part(m.content.clone()));
+    if !typed.trim().is_empty() {
+        parts.push(text_part(typed));
     }
     // Only text (text files, documents): one string, which every server takes.
     if parts.iter().all(|p| p["type"] == "text") {
@@ -479,6 +550,31 @@ fn user_message(m: &Message, opts: History) -> Value {
         return json!({ "role": "user", "content": joined });
     }
     json!({ "role": "user", "content": parts })
+}
+
+/// The pictures a round's `read_file` calls opened, as the message after its
+/// tool results (tool results are text for most servers).
+fn images_message(images: &[(String, Attachment)], files: &Files) -> Option<Value> {
+    if images.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (path, a) in images {
+        if files.caps.vision {
+            parts.push(text_part(format!("[Image: {path}]")));
+            parts.extend(attachments::content_parts(&files.root, std::slice::from_ref(a), files.caps));
+        } else {
+            parts.push(text_part(format!("[Image: {path}, which this model can't see]")));
+        }
+    }
+    Some(json!({ "role": "user", "content": parts }))
+}
+
+/// The picture a `read_file` part opened.
+fn image_of(detail: &Option<Value>) -> Option<(String, Attachment)> {
+    let d = detail.as_ref()?;
+    let a = serde_json::from_value(d.get("image")?.clone()).ok()?;
+    Some((d.get("path").and_then(Value::as_str).unwrap_or("").to_string(), a))
 }
 
 /// An assistant message, with its reasoning as `reasoning_content` when there is some.
@@ -542,6 +638,7 @@ fn history_messages(history: &[Message], opts: History) -> Vec<Value> {
         let mut thought = String::new();
         let mut calls: Vec<Value> = Vec::new();
         let mut results: Vec<Value> = Vec::new();
+        let images = std::cell::RefCell::new(Vec::<(String, Attachment)>::new());
         // A round ends with its tool calls: they go out with the text and thinking before them.
         let flush = |text: &mut String, thought: &mut String, calls: &mut Vec<Value>, results: &mut Vec<Value>, out: &mut Vec<Value>, round: &mut usize| {
             if calls.is_empty() {
@@ -552,6 +649,8 @@ fn history_messages(history: &[Message], opts: History) -> Vec<Value> {
             msg["tool_calls"] = json!(calls.clone());
             out.push(tag(msg, &m.id, round));
             out.append(results);
+            let seen = images.take();
+            out.extend(opts.files.and_then(|f| images_message(&seen, f)));
             calls.clear();
             text.clear();
             thought.clear();
@@ -570,6 +669,16 @@ fn history_messages(history: &[Message], opts: History) -> Vec<Value> {
                 Part::Text { text: t } => {
                     flush(&mut text, &mut thought, &mut calls, &mut results, &mut out, &mut round);
                     text.push_str(t);
+                }
+                Part::User { text: t, at, files, .. } => {
+                    flush(&mut text, &mut thought, &mut calls, &mut results, &mut out, &mut round);
+                    // What the model had just said, when the message came after its answer.
+                    if !text.trim().is_empty() {
+                        out.push(tag(assistant_message(json!(text.trim()), &thought), &m.id, &mut round));
+                    }
+                    text.clear();
+                    thought.clear();
+                    out.push(user_content(t, *at, files, opts));
                 }
                 // A summary: what came before goes, the summary takes its place.
                 Part::Tool { server_id, tool, status, detail, .. } if server_id == crate::agent::SERVER_ID && tool == "summarize" => {
@@ -595,9 +704,12 @@ fn history_messages(history: &[Message], opts: History) -> Vec<Value> {
 [Used {tool} with {arguments}: {clipped}]
 "));
                 }
-                Part::Tool { id, server, tool, arguments, status, result, .. } => {
+                // Never sent: the reply ended while the model wrote it.
+                Part::Tool { status, .. } if matches!(status.as_str(), "writing" | "queued") => {}
+                Part::Tool { id, server, tool, arguments, status, result, detail, .. } => {
+                    images.borrow_mut().extend(image_of(detail));
                     let answer = match status.as_str() {
-                        "denied" => "The user declined this tool call.".to_string(),
+                        "denied" => result.clone().unwrap_or_else(|| DECLINED.into()),
                         _ => result.clone().unwrap_or_else(|| "The tool call didn't finish.".into()),
                     };
                     if tools {
@@ -733,10 +845,14 @@ struct Prepared {
     /// The request's size, when it may summarize first (checked again once the
     /// server has said its context).
     start_size: Option<u64>,
+    files: Files,
 }
 
 /// Agent sessions summarize when a request fills this much of the context.
 const SUMMARIZE_AT: f64 = 0.85;
+
+/// The biggest picture `read_file` opens.
+const MAX_IMAGE: u64 = 20 * 1024 * 1024;
 
 /// Tool rounds one reply may take in an Agent session (a chat's come from Settings).
 const AGENT_ROUNDS: u32 = 200;
@@ -796,7 +912,7 @@ fn prepare(core: &Core, chat: &crate::db::Chat, history: &[Message], provider_id
             }
         };
         let start_note = core.db.start_note(&chat.summary.id)?;
-        let block = crate::agent::prompt(&ctx.folder.to_string_lossy(), ctx.mode(core), Some(&instructions), start_note.as_deref());
+        let block = crate::agent::prompt(&ctx.folder.to_string_lossy(), Some(&instructions), start_note.as_deref());
         system = if system.is_empty() { block } else { format!("{block}\n\n{system}") };
     }
     if let Some(block) = skills::prompt_block(&skills) {
@@ -846,7 +962,7 @@ fn prepare(core: &Core, chat: &crate::db::Chat, history: &[Message], provider_id
     let size = used.unwrap_or(0).max(estimate_tokens(&messages) + estimate_tokens(&specs));
     let start_size = (agent.is_some() && !just_summarized).then_some(size);
     let summarize_first = start_size.is_some_and(|s| context.is_some_and(|c| s as f64 >= SUMMARIZE_AT * c as f64));
-    Ok(Prepared { provider, body, messages, specs, routes, settings, agent, context, summarize_first, start_size })
+    Ok(Prepared { provider, body, messages, specs, routes, settings, agent, context, summarize_first, start_size, files })
 }
 
 /// The model's context as last known: the user's number, else the server's last answer.
@@ -905,6 +1021,8 @@ pub fn start_reply(app: &AppHandle, chat_id: &str, parent: &str, provider_id: &s
         context: p.context,
         summarize_first: p.summarize_first,
         start_size: p.start_size,
+        files: p.files,
+        stamps: p.settings.share_date,
         provider: p.provider,
         model: model.to_string(),
         title,
@@ -930,7 +1048,7 @@ enum Pickup {
 /// A tool call that never finished: stopped while it waited for the user or ran.
 fn unfinished_tool(p: &Part) -> bool {
     matches!(p, Part::Tool { status, result, .. }
-        if matches!(status.as_str(), "approval" | "question" | "running" | "denied") || (status == "error" && result.as_deref() == Some("Stopped")))
+        if matches!(status.as_str(), "writing" | "queued" | "approval" | "question" | "running") || (status == "denied" && result.is_none()) || (status == "error" && result.as_deref() == Some("Stopped")))
 }
 
 /// Trims a reply that didn't finish to where it can go on: tool calls that
@@ -951,7 +1069,7 @@ fn trim_for_continue(parts: &mut Vec<Part>) -> Pickup {
 
 /// The text of the reply's last round: what comes after its last tool call.
 fn trailing_text(parts: &[Part]) -> String {
-    let start = parts.iter().rposition(|p| matches!(p, Part::Tool { .. })).map_or(0, |i| i + 1);
+    let start = parts.iter().rposition(|p| matches!(p, Part::Tool { .. } | Part::User { .. })).map_or(0, |i| i + 1);
     parts[start..].iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect()
 }
 
@@ -960,7 +1078,14 @@ fn trailing_text(parts: &[Part]) -> String {
 fn tool_rounds(parts: &[Part]) -> usize {
     let mut rounds = 0;
     let mut in_calls = false;
+    let mut said = false;
     for p in parts {
+        // A message that came after an answer: that answer was a round too.
+        if matches!(p, Part::User { .. }) {
+            rounds += usize::from(said);
+            (in_calls, said) = (false, false);
+            continue;
+        }
         let call = matches!(p, Part::Tool { server_id, .. } if server_id != crate::anthropic::HOSTED);
         if call && !in_calls {
             rounds += 1;
@@ -968,6 +1093,7 @@ fn tool_rounds(parts: &[Part]) -> usize {
         if call || matches!(p, Part::Reasoning { .. } | Part::Text { .. }) {
             in_calls = call;
         }
+        said = !call && (said || matches!(p, Part::Text { text } if !text.trim().is_empty()));
     }
     rounds
 }
@@ -1062,6 +1188,8 @@ pub fn continue_reply(app: &AppHandle, chat_id: &str, message_id: &str) -> Resul
         context: p.context,
         summarize_first: false,
         start_size: None,
+        files: p.files,
+        stamps: p.settings.share_date,
         provider: p.provider,
         model: model.to_string(),
         title: None,
@@ -1193,6 +1321,10 @@ struct Job {
     model: String,
     /// The request's size as `prepare` estimated it, when it may summarize first.
     start_size: Option<u64>,
+    /// Where files are kept, and what the model takes of them.
+    files: Files,
+    /// User messages start with when they were sent.
+    stamps: bool,
 }
 
 /// What a continued reply starts from.
@@ -1291,6 +1423,132 @@ impl Tracker {
         self.op(Op::Tool { part });
         self.flush(true);
     }
+
+    /// Calls the model was writing (or that never got their turn) go.
+    fn drop_unrun(&mut self) {
+        let ids: Vec<String> = self.parts.iter().filter_map(|p| if let Part::Tool { id, status, .. } = p { matches!(status.as_str(), "writing" | "queued").then(|| id.clone()) } else { None }).collect();
+        for id in ids {
+            self.op(Op::Drop { id });
+        }
+        self.flush(true);
+    }
+}
+
+/// A tool call's id among the reply's parts: the server's, or one of Relay's.
+/// Some servers number every round's calls from zero, so it's made new when
+/// an earlier call has it.
+fn call_id(c: &CallAcc, i: usize, round: u32, seen: &std::collections::HashSet<String>) -> String {
+    let mut id = if c.id.is_empty() { format!("call_{round}_{i}") } else { c.id.clone() };
+    while seen.contains(&id) {
+        id.push_str(&format!("_{round}"));
+    }
+    id
+}
+
+/// A call's arguments as an object. Err: what the model is told.
+fn call_args(text: &str, cut_off: bool) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        // Written twice over: a string holding the object.
+        Ok(Value::String(s)) if serde_json::from_str::<Value>(&s).is_ok_and(|v| v.is_object()) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+        Ok(_) => Err("This call didn't run: its arguments must be a JSON object. Send it again.".into()),
+        Err(_) if cut_off => Err("This call didn't run: your reply reached its length limit before the call was complete. Do it in smaller parts, like writing the start of the file first and adding the rest with edit_file.".into()),
+        Err(e) => Err(format!("This call didn't run: its arguments aren't valid JSON ({e}). Inside a string, write \" as \\\" and a line break as \\n. Fix that and send the call again.")),
+    }
+}
+
+/// The top-level strings of a JSON object that may still be being written:
+/// (key, text so far).
+fn partial_strings(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut it = s.trim_start().strip_prefix('{').unwrap_or("").chars().peekable();
+    // A string from after its opening quote; whether it was closed.
+    fn string(it: &mut std::iter::Peekable<std::str::Chars>) -> (String, bool) {
+        let mut out = String::new();
+        while let Some(c) = it.next() {
+            match c {
+                '"' => return (out, true),
+                '\\' => match it.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => {}
+                    Some('u') => {
+                        let hex: String = it.by_ref().take(4).collect();
+                        out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+                    }
+                    Some(c) => out.push(c),
+                    None => {}
+                },
+                c => out.push(c),
+            }
+        }
+        (out, false)
+    }
+    while let Some(c) = it.next() {
+        if c != '"' {
+            continue;
+        }
+        let (key, closed) = string(&mut it);
+        if !closed {
+            break;
+        }
+        while it.next_if(|c| c.is_whitespace() || *c == ':').is_some() {}
+        if it.next_if_eq(&'"').is_some() {
+            let (text, _) = string(&mut it);
+            out.push((key, text));
+            continue;
+        }
+        // Not a string: past it, to the comma that ends it.
+        let mut depth = 0i32;
+        while let Some(&c) = it.peek() {
+            if depth <= 0 && matches!(c, ',' | '}') {
+                break;
+            }
+            it.next();
+            match c {
+                '"' => {
+                    string(&mut it);
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// What a call's card shows while the model writes it: the short arguments,
+/// and how far the long one is (its lines, and the last few).
+fn preview_of(arguments: &str) -> (Value, Value) {
+    let strings = partial_strings(arguments);
+    let mut short = serde_json::Map::new();
+    let mut long: Option<&str> = None;
+    for (k, v) in &strings {
+        match k.as_str() {
+            "content" | "new_text" | "old_text" | "text" | "code" | "body" => long = Some(v),
+            _ if v.len() <= 2000 => {
+                short.insert(k.clone(), json!(v));
+            }
+            _ => long = Some(v),
+        }
+    }
+    let mut detail = json!({});
+    if let Some(p) = short.get("path") {
+        detail["path"] = p.clone();
+    }
+    detail["writing"] = match long.filter(|t| !t.is_empty()) {
+        Some(t) => {
+            let last: Vec<&str> = t.lines().rev().take(8).collect();
+            let tail: Vec<String> = last.iter().rev().map(|l| l.chars().take(200).collect()).collect();
+            json!({ "lines": t.lines().count(), "tail": tail.join("\n") })
+        }
+        None => json!({ "lines": 0, "tail": "" }),
+    };
+    (Value::Object(short), detail)
 }
 
 fn set_detail(part: &mut Part, value: Option<Value>) {
@@ -1415,6 +1673,50 @@ fn drop_old_outputs(messages: &mut [Value]) -> bool {
 }
 
 impl Job {
+    /// The model just called a tool: if Relay had it down as one that can't
+    /// (or didn't know), that's corrected. The user's own word stays.
+    fn can_call(&self, core: &Core) {
+        let Ok(Some(mut p)) = core.db.provider(&self.provider.id) else { return };
+        let mut caps = p.caps.get(&self.model).copied().unwrap_or_else(|| llm::guess_caps(&p.base_url, &self.model));
+        if caps.tools == Some(true) {
+            return;
+        }
+        caps.tools = Some(true);
+        p.caps.insert(self.model.clone(), caps);
+        if core.db.save_provider(&p).is_ok() {
+            let _ = self.app.emit("model-caps", json!({ "providerId": p.id, "model": self.model }));
+        }
+    }
+
+    /// Refuses a step: its card, the session's blocked list, and what the model reads.
+    fn block_step(&self, core: &Core, tr: &mut Tracker, part: &mut Part, ctx: &crate::agent::Ctx, call: (&str, &Value, &str), r: crate::agent::Refusal) -> String {
+        let (tool, args, mode) = call;
+        let mut text = r.text(mode);
+        // A second refusal under the same rule in this reply: drop that sub-task.
+        let again = tr.parts.iter().any(|p| matches!(p, Part::Tool { status, detail: Some(d), .. } if status == "blocked" && d.pointer("/blocked/rule").and_then(Value::as_str) == Some(r.rule.as_str())));
+        if again {
+            text.push_str("\nThis rule has refused a step twice now: drop that sub-task, note it for your final message, and carry on with the rest.");
+        }
+        set_detail(part, Some(json!({ "blocked": { "rule": r.rule, "why": r.why } })));
+        set_tool_state(part, "blocked", Some(text.clone()), None);
+        tr.set_tool(part.clone());
+        let entry = json!({
+            "tool": tool,
+            "args": args,
+            "rule": r.rule,
+            "why": r.why,
+            "mode": mode,
+            "at": crate::db::now_ms(),
+            "messageId": self.message_id,
+            "callId": part_id(part),
+            "ran": false,
+        });
+        if let Ok(list) = core.db.update_blocked(&ctx.chat_id, |l| l.push(entry)) {
+            let _ = self.app.emit("agent-blocked", json!({ "chatId": ctx.chat_id, "count": list.iter().filter(|e| e["ran"] != true).count() }));
+        }
+        text
+    }
+
     /// The reply waits for the user (or stops waiting): the sidebar marks the
     /// chat, and Holster says so when Relay isn't in front.
     fn waiting(&self, on: bool, what: &str) {
@@ -1522,6 +1824,36 @@ impl Job {
     /// An agent tool call: judged by the session's mode, asked, refused or
     /// run. Returns what goes back to the model, or None when the reply was
     /// stopped meanwhile.
+    /// `read_file` on a picture: a copy is kept with the chat (the file may
+    /// change), and models that see get it after the round's results. None:
+    /// it isn't a picture.
+    fn open_image(&self, core: &Core, ctx: &crate::agent::Ctx, args: &Value) -> Option<crate::agent::files::Outcome> {
+        use crate::agent::files::Outcome;
+        let path = crate::agent::paths::resolve(&ctx.folder, args.get("path").and_then(Value::as_str)?);
+        let ext = path.extension()?.to_string_lossy().to_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") || !path.is_file() {
+            return None;
+        }
+        let shown = crate::agent::paths::shown(&path, &ctx.folder);
+        let fail = |text: String| Some(Outcome { text, error: true, detail: Some(json!({ "path": shown })) });
+        if !self.files.caps.vision {
+            return fail(format!("{shown} is a picture, and this model can't see pictures."));
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_IMAGE) {
+            return fail(format!("{shown} is over {} MB, too big to look at.", MAX_IMAGE / (1024 * 1024)));
+        }
+        let a = match attachments::add_path(&self.files.root, &path) {
+            Ok(a) if a.kind == "image" => a,
+            Ok(a) => {
+                attachments::forget(&attachments::root(&core.data_dir), [a.id], &Default::default());
+                return fail(format!("{shown} isn't a picture Relay can open."));
+            }
+            Err(e) => return fail(e),
+        };
+        let size = a.width.zip(a.height).map(|(w, h)| format!(" ({w} × {h})")).unwrap_or_default();
+        Some(Outcome { text: format!("{shown} is a picture{size}: it follows."), error: false, detail: Some(json!({ "path": shown, "image": a })) })
+    }
+
     async fn run_agent_tool(&self, core: &Core, tr: &mut Tracker, part: &mut Part, tool: &str, args: &Value) -> Option<String> {
         // Asking and the to-do list work in chats too.
         if tool == "todo" {
@@ -1559,8 +1891,9 @@ impl Job {
                 None => None,
             };
             self.waiting(false, "");
+            let by_message = answer.as_deref() == Some(STEERED);
             let answers: Option<Value> = answer.as_deref().and_then(|a| serde_json::from_str(a).ok()).filter(Value::is_array);
-            let text = crate::agent::answers_text(&questions, answers.as_ref());
+            let text = if by_message { "The user sent a message instead of picking an answer: read it, then go on.".to_string() } else { crate::agent::answers_text(&questions, answers.as_ref()) };
             set_detail(part, Some(json!({ "questions": questions, "answers": answers })));
             set_tool_state(part, "done", Some(text.clone()), Some(t0.elapsed().as_millis() as u64));
             tr.set_tool(part.clone());
@@ -1586,36 +1919,15 @@ impl Job {
             v => v,
         };
         match verdict {
-            crate::agent::Verdict::Refuse(r) => {
-                let mut text = r.text(mode);
-                // A second refusal under the same rule in this reply: drop that sub-task.
-                let again = tr.parts.iter().any(|p| matches!(p, Part::Tool { status, detail: Some(d), .. } if status == "blocked" && d.pointer("/blocked/rule").and_then(Value::as_str) == Some(r.rule.as_str())));
-                if again {
-                    text.push_str("\nThis rule has refused a step twice now: drop that sub-task, note it for your final message, and carry on with the rest.");
-                }
-                set_detail(part, Some(json!({ "blocked": { "rule": r.rule, "why": r.why } })));
-                set_tool_state(part, "blocked", Some(text.clone()), None);
-                tr.set_tool(part.clone());
-                let entry = json!({
-                    "tool": tool,
-                    "args": args,
-                    "rule": r.rule,
-                    "why": r.why,
-                    "mode": mode,
-                    "at": crate::db::now_ms(),
-                    "messageId": self.message_id,
-                    "callId": part_id(part),
-                    "ran": false,
-                });
-                if let Ok(list) = core.db.update_blocked(&ctx.chat_id, |l| l.push(entry)) {
-                    let _ = self.app.emit("agent-blocked", json!({ "chatId": ctx.chat_id, "count": list.iter().filter(|e| e["ran"] != true).count() }));
-                }
-                return Some(text);
-            }
+            crate::agent::Verdict::Refuse(r) => return Some(self.block_step(core, tr, part, ctx, (tool, args, mode), r)),
             crate::agent::Verdict::Ask(note) => {
                 let mut detail = crate::agent::preview(ctx, tool, args).unwrap_or_else(|| json!({}));
                 if let Some(n) = note {
                     detail["note"] = json!(n);
+                }
+                // What "Always allow" would let through in this folder.
+                if !facts.kinds.is_empty() {
+                    detail["always"] = json!(facts.kinds);
                 }
                 set_detail(part, Some(detail));
                 set_tool_state(part, "approval", None, None);
@@ -1646,11 +1958,23 @@ impl Job {
                             let _ = self.app.emit("chat-updated", &c);
                         }
                     }
+                    "always" if !facts.kinds.is_empty() => {
+                        let key = crate::agent::folder_key(&ctx.folder);
+                        core.prefs.update(|s| {
+                            let allowed = &mut s.folders.entry(key).or_default().allow_commands;
+                            for k in &facts.kinds {
+                                if !allowed.iter().any(|a| a.eq_ignore_ascii_case(k)) {
+                                    allowed.push(k.clone());
+                                }
+                            }
+                        });
+                    }
                     "once" | "always" => {}
-                    _ => {
-                        set_tool_state(part, "denied", None, None);
+                    other => {
+                        let why = (other == STEERED).then(|| DECLINED_BY_MESSAGE.to_string());
+                        set_tool_state(part, "denied", why.clone(), None);
                         tr.set_tool(part.clone());
-                        return Some("The user declined this tool call.".into());
+                        return Some(why.unwrap_or_else(|| DECLINED.into()));
                     }
                 }
             }
@@ -1660,17 +1984,23 @@ impl Job {
         tr.set_tool(part.clone());
         // Before a change, the folder is recorded: "Restore to before this".
         let mut saved = json!({});
-        if crate::agent::is_step(tool) {
+        if crate::agent::is_step(tool) && !facts.read_only {
             let label = format!("Before {tool}");
             match crate::agent::checkpoint(&core_arc(&self.app), ctx, &self.message_id, part_id(part), &label).await {
                 Ok(id) => saved["checkpoint"] = json!(id),
                 Err(e) => saved["unprotected"] = json!(e),
             }
+            // Auto only deletes what can be undone.
+            let deletes = facts.deletes || (tool == "delete_path" && ctx.in_folder(args.get("path").and_then(Value::as_str).unwrap_or("")));
+            if mode == "auto" && deletes && saved.get("checkpoint").is_none() {
+                return Some(self.block_step(core, tr, part, ctx, (tool, args, mode), crate::agent::guard::no_undo()));
+            }
         }
         let t0 = Instant::now();
         let res = if let Some(which) = which {
             // Auto: secrets out of the environment (allowed ones masked), the venv on PATH.
-            let (env, masks) = if mode == "auto" { crate::agent::auto_env(&core_arc(&self.app), ctx) } else { Default::default() };
+            let undoable = saved.get("checkpoint").is_some();
+            let (env, masks) = if mode == "auto" { crate::agent::auto_env(&core_arc(&self.app), ctx, undoable) } else { Default::default() };
             // The card shows the output as it comes.
             let base = saved.clone();
             let (mut out, cancelled) = crate::agent::run_command(ctx, which, args, &env, &self.token, |live| {
@@ -1705,7 +2035,7 @@ impl Job {
             (!cancelled).then_some(out)
         } else if tool == "processes" {
             let out = if args.get("action").and_then(Value::as_str) == Some("wait") {
-                crate::agent::wait_process(ctx, args, &self.token).await
+                crate::agent::wait_process(ctx, args, &self.token, || core.streams.steered(&self.message_id)).await
             } else {
                 Some(crate::agent::processes(ctx, args))
             };
@@ -1715,9 +2045,10 @@ impl Job {
                 return None;
             };
             if mode == "auto" {
-                let (_, masks) = crate::agent::auto_env(&core_arc(&self.app), ctx);
-                out.text = crate::agent::mask(&out.text, &masks);
+                out.text = crate::agent::mask(&out.text, &crate::agent::secret_values(core, &ctx.folder));
             }
+            Some(out)
+        } else if let Some(out) = (tool == "read_file").then(|| self.open_image(core, ctx, args)).flatten() {
             Some(out)
         } else {
             tokio::select! {
@@ -1814,6 +2145,11 @@ impl Job {
         let mut nudged = false;
         let mut full_cuts = 0u32;
 
+        let opts_files = self.files.clone();
+        let opts = History { tools: true, reasoning: self.send_reasoning, stamps: self.stamps, files: Some(&opts_files) };
+        // The model has called a tool: whatever Relay thought, it can.
+        let mut called = false;
+
         'rounds: for round in 0..=self.max_rounds {
             if round > 0 {
                 self.refresh_context().await;
@@ -1843,6 +2179,14 @@ impl Job {
                             trimmed = true;
                         }
                     }
+                }
+            }
+            // What the user sent while the last step ran.
+            if round > 0 && !paused {
+                for s in core.streams.take_inbox(&self.message_id) {
+                    messages.push(user_content(&s.text, s.at, &s.files, opts));
+                    tr.op(Op::User { part: Part::User { id: s.id, text: s.text, at: s.at, files: s.files } });
+                    tr.flush(true);
                 }
             }
             let mut body = match resume.and_then(|r| r.first_body.as_ref()).filter(|_| round == 0) {
@@ -1885,6 +2229,9 @@ impl Job {
             let may_cut_full = self.agent.is_some() && full_cuts < 2 && line.is_some_and(|l| req_size < l);
             let mut out_bytes: u64 = 0;
             let (mut thought_checked, mut text_checked) = (0usize, 0usize);
+            // Ids the earlier rounds' calls have.
+            let seen: std::collections::HashSet<String> = tr.parts.iter().filter_map(|p| if let Part::Tool { id, .. } = p { Some(id.clone()) } else { None }).collect();
+            let mut shown_at: Option<(usize, Instant)> = None;
 
             let result = llm::stream_chat(&self.api, &self.base, self.key.as_deref(), body, &round_token, |event| {
                 match &event {
@@ -1915,6 +2262,24 @@ impl Job {
                     Event::ToolCall { index, id, name, arguments } => {
                         round_first.get_or_insert_with(Instant::now);
                         add_call_piece(&mut calls, index, id, name, &arguments);
+                        // The card grows while the model writes the call (a long
+                        // file takes minutes on a local model).
+                        let due = shown_at.is_none_or(|(i, t)| i != index || t.elapsed() >= Duration::from_millis(if arguments.len() > 4096 { 600 } else { 180 }));
+                        if let Some((c, route)) = calls.get(index).filter(|c| due && !c.name.is_empty()).and_then(|c| Some((c, self.routes.get(&c.name)?))) {
+                            shown_at = Some((index, Instant::now()));
+                            let (short, detail) = preview_of(&c.arguments);
+                            tr.set_tool(Part::Tool {
+                                id: call_id(c, index, round, &seen),
+                                server_id: route.server_id.clone(),
+                                server: route.server.clone(),
+                                tool: route.tool.clone(),
+                                arguments: short.to_string(),
+                                status: "writing".into(),
+                                result: None,
+                                ms: None,
+                                detail: Some(detail),
+                            });
+                        }
                     }
                     Event::Usage { prompt, completion } => round_usage = Some((prompt, completion)),
                     Event::Finish(reason) => finish = Some(reason),
@@ -2008,6 +2373,9 @@ impl Job {
                 }
             }
             paused = false;
+            if cut.is_some() || !matches!(result, Ok(End::Done)) {
+                tr.drop_unrun();
+            }
             // Relay cut the round (the user didn't stop the reply).
             if let (Some(why), false) = (cut, self.token.is_cancelled()) {
                 if let Cut::Loop { thought } = why {
@@ -2049,7 +2417,8 @@ impl Job {
                     break;
                 }
             }
-            let calls: Vec<CallAcc> = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
+            let (ids, calls): (Vec<String>, Vec<CallAcc>) =
+                calls.into_iter().enumerate().filter(|(_, c)| !c.name.is_empty()).map(|(i, c)| (call_id(&c, i, round, &seen), c)).unzip();
             if calls.is_empty() {
                 if finish.as_deref() == Some("pause_turn") && round < self.max_rounds {
                     if let Some(b) = blocks {
@@ -2059,12 +2428,25 @@ impl Job {
                         continue;
                     }
                 }
+                // It's done, but the user sent something meanwhile: on to that.
+                if round < self.max_rounds && core.streams.steered(&self.message_id) {
+                    if !round_text.trim().is_empty() {
+                        let mut msg = assistant_message(json!(round_text.trim()), if self.send_reasoning { &round_thought } else { "" });
+                        if let Some(b) = blocks {
+                            msg["_native"] = json!(b);
+                        }
+                        messages.push(msg);
+                    }
+                    continue;
+                }
                 break;
+            }
+            if !called {
+                called = true;
+                self.can_call(&core);
             }
 
             // The model asked for tools: run them (with the user's OK), then ask again.
-            let ids: Vec<String> =
-                calls.iter().enumerate().map(|(i, c)| if c.id.is_empty() { format!("call_{round}_{i}") } else { c.id.clone() }).collect();
             let tool_calls: Vec<Value> = calls
                 .iter()
                 .zip(&ids)
@@ -2086,20 +2468,36 @@ impl Job {
             }
             messages.push(msg);
 
-            for (c, id) in calls.iter().zip(&ids) {
-                let route = self.routes.get(&c.name).cloned();
-                let arguments = if c.arguments.trim().is_empty() { "{}".to_string() } else { c.arguments.clone() };
-                let mut part = Part::Tool {
-                    id: id.clone(),
-                    server_id: route.as_ref().map(|r| r.server_id.clone()).unwrap_or_default(),
-                    server: route.as_ref().map(|r| r.server.clone()).unwrap_or_default(),
-                    tool: route.as_ref().map(|r| r.tool.clone()).unwrap_or_else(|| c.name.clone()),
-                    arguments: arguments.clone(),
-                    status: "running".into(),
+            let part_of = |c: &CallAcc, id: &str, status: &str| {
+                let route = self.routes.get(&c.name);
+                Part::Tool {
+                    id: id.to_string(),
+                    server_id: route.map(|r| r.server_id.clone()).unwrap_or_default(),
+                    server: route.map(|r| r.server.clone()).unwrap_or_default(),
+                    tool: route.map(|r| r.tool.clone()).unwrap_or_else(|| c.name.clone()),
+                    arguments: if c.arguments.trim().is_empty() { "{}".to_string() } else { c.arguments.clone() },
+                    status: status.into(),
                     result: None,
                     ms: None,
                     detail: None,
-                };
+                }
+            };
+            // Written, and waiting for their turn.
+            for (c, id) in calls.iter().zip(&ids) {
+                tr.op(Op::Tool { part: part_of(c, id, "queued") });
+            }
+            let mut images: Vec<(String, Attachment)> = Vec::new();
+            for (c, id) in calls.iter().zip(&ids) {
+                let route = self.routes.get(&c.name).cloned();
+                let mut part = part_of(c, id, "running");
+                // The user said something: the rest of this round waits for the model to read it.
+                if core.streams.steered(&self.message_id) {
+                    set_detail(&mut part, Some(json!({ "skipped": true })));
+                    set_tool_state(&mut part, "denied", Some(SKIPPED.into()), None);
+                    tr.set_tool(part);
+                    messages.push(json!({ "role": "tool", "tool_call_id": id, "content": SKIPPED }));
+                    continue;
+                }
                 let Some(route) = route else {
                     let msg = format!("There's no tool called {}.", c.name);
                     set_tool_state(&mut part, "error", Some(msg.clone()), None);
@@ -2107,10 +2505,26 @@ impl Job {
                     messages.push(json!({ "role": "tool", "tool_call_id": id, "content": msg }));
                     continue;
                 };
-                let args: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
+                let args = match call_args(&c.arguments, finish.as_deref() == Some("length")) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let (_, mut detail) = preview_of(&c.arguments);
+                        if let Some(d) = detail.as_object_mut() {
+                            d.remove("writing");
+                        }
+                        set_detail(&mut part, Some(detail));
+                        set_tool_state(&mut part, "error", Some(e.clone()), None);
+                        tr.set_tool(part);
+                        messages.push(json!({ "role": "tool", "tool_call_id": id, "content": e }));
+                        continue;
+                    }
+                };
                 if route.server_id == crate::agent::SERVER_ID {
                     match self.run_agent_tool(&core, &mut tr, &mut part, &route.tool, &args).await {
                         Some(answer) => {
+                            if let Part::Tool { detail, .. } = &part {
+                                images.extend(image_of(detail));
+                            }
                             messages.push(json!({ "role": "tool", "tool_call_id": id, "content": answer }));
                             continue;
                         }
@@ -2179,9 +2593,10 @@ impl Job {
                         break 'rounds;
                     }
                     if decision != "once" && decision != "always" {
-                        set_tool_state(&mut part, "denied", None, None);
+                        let why = (decision == STEERED).then(|| DECLINED_BY_MESSAGE.to_string());
+                        set_tool_state(&mut part, "denied", why.clone(), None);
                         tr.set_tool(part);
-                        messages.push(json!({ "role": "tool", "tool_call_id": id, "content": "The user declined this tool call." }));
+                        messages.push(json!({ "role": "tool", "tool_call_id": id, "content": why.unwrap_or_else(|| DECLINED.into()) }));
                         continue;
                     }
                 }
@@ -2222,14 +2637,19 @@ impl Job {
                 };
                 messages.push(json!({ "role": "tool", "tool_call_id": id, "content": answer }));
             }
+            messages.extend(images_message(&images, &self.files));
         }
 
         // Close a reasoning part the stream ended in.
         tr.end_thought();
-        tr.flush(true);
+        tr.drop_unrun();
         let parts = std::mem::take(&mut tr.parts);
         let answered = tr.answered;
-        core.streams.end(&self.message_id);
+        // Messages the model never got go back to the composer.
+        let left = core.streams.end(&self.message_id);
+        if !left.is_empty() {
+            let _ = self.app.emit("steer-left", json!({ "chatId": self.chat_id, "items": left }));
+        }
 
         let content: String = parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect();
         let reasoning: String = parts
@@ -2704,7 +3124,7 @@ fix it") && t.contains("TOOL CALL agent__read_file"));
     fn rounds_and_trailing_text_follow_history_messages() {
         let text = |t: &str| Part::Text { text: t.into() };
         let parts = vec![text("a"), call("1", "done", Some("x")), call("2", "done", Some("y")), text("b"), call("3", "done", Some("z")), text("c "), text("d")];
-        assert_eq!(tool_rounds(&parts), 2);
+        assert_eq!(tool_rounds(&parts[..7]), 2);
         assert_eq!(trailing_text(&parts), "c d");
         assert_eq!(trailing_text(&[text("only")]), "only");
         // history_messages sends one assistant message per tool round, then the text.
@@ -2760,5 +3180,112 @@ fix it") && t.contains("TOOL CALL agent__read_file"));
         // Read tokens add up; an older first part counts its last request.
         let s = merge_stats(&json!({ "promptTokens": 300 }), json!({ "readTokens": 900 }));
         assert_eq!(s["readTokens"], 1200);
+    }
+
+    #[test]
+    fn half_written_calls_show_what_they_have() {
+        let args = r#"{"description":"Write the page","path":"a.html","n":[1,{"x":"}"}],"content":"<p>\"hi\"</p>\nline 2\nli"#;
+        let got = partial_strings(args);
+        assert_eq!(got[1], ("path".to_string(), "a.html".to_string()));
+        assert_eq!(got[2].1, "<p>\"hi\"</p>\nline 2\nli");
+        let (short, detail) = preview_of(args);
+        assert_eq!(short, json!({ "description": "Write the page", "path": "a.html" }));
+        assert_eq!((&detail["path"], &detail["writing"]["lines"]), (&json!("a.html"), &json!(3)));
+        // Cut anywhere, it never fails (outside data must never panic).
+        for i in 0..args.len() {
+            preview_of(&args[..i]);
+        }
+        for odd in ["", "[1]", "{\"a\"", "{\"a\":\"\\u12", "{\"a\":\"\\", "}}}", "{\"é\":\"\\ud83d"] {
+            preview_of(odd);
+        }
+    }
+
+    #[test]
+    fn broken_arguments_say_whats_wrong() {
+        assert_eq!(call_args("", false), Ok(json!({})));
+        assert_eq!(call_args(r#"{"a":1}"#, false), Ok(json!({ "a": 1 })));
+        assert_eq!(call_args(r#""{\"a\":1}""#, false), Ok(json!({ "a": 1 })));
+        let e = call_args(r#"{"content":"<div class="card">"}"#, false).unwrap_err();
+        assert!(e.contains("aren't valid JSON") && e.contains(r#"write " as \" and a line break as \n"#), "{e}");
+        assert!(call_args(r#"{"content":"half"#, true).unwrap_err().contains("length limit"));
+        assert!(call_args("[1]", false).is_err());
+    }
+
+    #[test]
+    fn call_ids_are_new_in_every_round() {
+        let c = |id: &str| CallAcc { id: id.into(), ..Default::default() };
+        let seen = ["call_0".to_string(), "call_1_0".to_string()].into_iter().collect();
+        assert_eq!(call_id(&c("call_0"), 0, 1, &seen), "call_0_1");
+        assert_eq!(call_id(&c(""), 0, 1, &seen), "call_1_0_1");
+        assert_eq!(call_id(&c("x"), 0, 1, &seen), "x");
+    }
+
+    #[test]
+    fn messages_sent_while_it_worked_stay_where_they_were_read() {
+        let user = Part::User { id: "s1".into(), text: "use pnpm".into(), at: 0, files: Vec::new() };
+        let mut denied = call("c2", "denied", Some(SKIPPED));
+        set_detail(&mut denied, None);
+        let parts = vec![
+            Part::Reasoning { text: "hm".into(), ms: None },
+            call("c1", "done", Some("ok")),
+            denied,
+            user.clone(),
+            Part::Text { text: "Done with pnpm.".into() },
+            user,
+            Part::Text { text: "Really done.".into() },
+            call("c3", "writing", None),
+        ];
+        let history = [msg("user", "go", None), msg("assistant", "", Some(serde_json::to_value(&parts).unwrap()))];
+        let out = history_messages(&history, History { tools: true, reasoning: true, ..Default::default() });
+        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant", "user", "assistant"]);
+        assert_eq!(out[3]["content"], SKIPPED);
+        assert_eq!(out[4]["content"], "use pnpm");
+        assert_eq!(out[5]["content"], "Done with pnpm.");
+        // Each answer is a round of its own, for Anthropic's stored blocks and Continue.
+        assert_eq!(out[7]["_relay"]["round"], 2);
+        assert_eq!(tool_rounds(&parts[..7]), 2);
+        assert_eq!(trailing_text(&parts[..7]), "Really done.");
+        // What's saved reads back.
+        assert_eq!(serde_json::from_value::<Vec<Part>>(serde_json::to_value(&parts).unwrap()).unwrap(), parts);
+    }
+
+    #[test]
+    fn a_running_reply_takes_messages_and_frees_what_waits() {
+        let s = Streams::default();
+        let note = |id: &str| Steer { id: id.into(), text: "x".into(), at: 0, files: Vec::new() };
+        assert!(!s.steer("chat", note("a")), "nothing is running");
+        let token = s.start("m", "chat", Vec::new());
+        let mut rx = s.wait_for("m", "c1").unwrap();
+        assert!(s.steer("chat", note("a")) && s.steer("chat", note("b")));
+        assert_eq!(rx.try_recv().unwrap(), STEERED);
+        assert!(s.unsteer("chat", "a") && !s.unsteer("chat", "a"));
+        assert!(s.steered("m"));
+        assert_eq!(s.take_inbox("m").len(), 1);
+        assert!(!s.steered("m"));
+        s.steer("chat", note("c"));
+        assert_eq!(s.end("m")[0].id, "c", "what the model never got comes back");
+        s.start("m2", "chat", Vec::new());
+        s.stop_chat("chat");
+        assert!(!s.steer("chat", note("d")), "a stopped reply takes nothing");
+        assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    fn pictures_follow_their_round() {
+        let root = std::env::temp_dir().join(format!("relay-pic-{}", std::process::id()));
+        let a = attachments::add_bytes(&root, "p.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03", false, None).unwrap();
+        let mut read = call("c1", "done", Some("p.png is a picture (2 × 3): it follows."));
+        set_detail(&mut read, Some(json!({ "path": "img/p.png", "image": a })));
+        let history = [msg("user", "look", None), msg("assistant", "", Some(serde_json::to_value(vec![read, Part::Text { text: "A dot.".into() }]).unwrap()))];
+        let see = Files { root: root.clone(), caps: Caps { vision: true, ..Default::default() } };
+        let out = history_messages(&history, History { tools: true, files: Some(&see), ..Default::default() });
+        assert_eq!(out[3]["content"][0]["text"], "[Image: img/p.png]");
+        assert!(out[3]["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png"));
+        assert_eq!(out[4]["role"], "assistant");
+        let blind = Files { root: root.clone(), caps: Caps::default() };
+        let out = history_messages(&history, History { tools: true, files: Some(&blind), ..Default::default() });
+        assert!(out[3]["content"][0]["text"].as_str().unwrap().contains("can't see") && out[3]["content"].as_array().unwrap().len() == 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

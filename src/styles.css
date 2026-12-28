@@ -4693,3 +4693,196 @@ button.summary-divider:hover .summary-label {
   align-items: center;
   gap: 6px;
 }
+
+/* ---- An agent's steps, folded ---------------------------------------------- */
+
+.steps {
+  max-width: 100%;
+}
+.steps-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 8px 0 6px;
+  margin-left: -6px;
+  border-radius: 9px;
+  color: var(--text-2);
+  font-size: 13px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.steps-head:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.steps-head > svg {
+  flex: none;
+  color: var(--text-3);
+}
+.steps-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 2px 7px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-strong);
+}
+.steps-list .pill-head {
+  height: 30px;
+  padding: 0 8px 0 9px;
+  /* Its icon and words line up with the steps'. */
+  gap: 13px;
+  border-color: transparent;
+  background: transparent;
+}
+.steps-list .todo-line {
+  height: 30px;
+  padding-left: 9px;
+  gap: 13px;
+}
+.steps-list .todo-line svg {
+  width: 14px;
+  height: 14px;
+}
+/* A finished step: a row, not a card, until it's opened. */
+.tool-card.slim,
+.steps-list .tool-card {
+  border-color: transparent;
+  background: transparent;
+  border-radius: 9px;
+}
+.tool-card.slim .tool-head,
+.steps-list .tool-card .tool-head {
+  height: 30px;
+  padding: 0 8px 0 4px;
+  border-radius: 9px;
+}
+.tool-card.slim .tool-well,
+.steps-list .tool-card .tool-well {
+  color: var(--text-3);
+  background: none;
+}
+.tool-card.slim .tool-title {
+  font-weight: 400;
+}
+.tool-card.slim .tool-status > svg,
+.tool-card.slim .tool-status > span:not(.tool-ms) {
+  display: none;
+}
+.tool-card.slim .tool-body {
+  border-top: 0;
+}
+/* What the model is writing right now. */
+.writing-tail {
+  margin: 0 10px 10px;
+  padding: 8px 10px;
+  max-height: 168px;
+  overflow: hidden;
+  border-radius: 9px;
+  background: var(--code-bg);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 19px;
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+.sent-meanwhile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+}
+.sent-meanwhile .bubble {
+  cursor: text;
+}
+
+/* Messages waiting for the agent's current step to end. */
+.queued {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 8px 0 14px;
+}
+.queued-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.queued-row > svg {
+  flex: none;
+  color: var(--text-3);
+}
+.queued-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queued-when {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.queued-back {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  color: var(--text-3);
+}
+.queued-back:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.back-files {
+  margin: 0 0 14px;
+  padding: 8px 12px;
+  list-style: none;
+  border-radius: 9px;
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
+}
+.back-files li {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.back-files .more {
+  font-family: inherit;
+  color: var(--text-3);
+}
+.sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A picture the agent opened sits under its step, not where your files go. */
+.agent-card .msg-files {
+  align-items: flex-start;
+  margin: 0 0 4px;
+}
+.agent-card .msg-images {
+  justify-content: flex-start;
+}
+/* An even size, so it lands on whole pixels in its 24 px well. */
+.agent-card .tool-well svg {
+  width: 14px;
+  height: 14px;
+}

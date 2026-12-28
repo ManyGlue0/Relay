@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use super::deletes::{self, Line, Place};
 use super::paths::{self, Zone};
 use super::shell::Shell;
 use super::Refusal;
@@ -28,6 +29,29 @@ pub struct Cmd {
     pub reads: Vec<String>,
     /// The command's name is computed (`& $x`): can't be judged.
     pub dynamic: bool,
+    /// What a pipe feeds it (`Get-ChildItem *.log | Remove-Item`).
+    pub up: Option<Up>,
+    /// The command whose script block it runs in (`… | ForEach-Object { … }`).
+    pub block: Option<usize>,
+    /// It only runs when the command before it worked (`cd build && …`).
+    pub and: bool,
+}
+
+/// What comes through a pipe: another command's output, or plain values.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Up {
+    Cmd(usize),
+    Values(Vec<String>),
+}
+
+/// What a variable was given somewhere in the line. One set more than once
+/// has several: a delete has to be fine with each.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Val {
+    Text(String),
+    /// What command number `n` puts out.
+    From(usize),
+    Unknown,
 }
 
 /// A .NET method call in PowerShell (`[IO.File]::Delete(...)`).
@@ -42,6 +66,10 @@ pub struct Member {
 pub struct Parsed {
     pub cmds: Vec<Cmd>,
     pub members: Vec<Member>,
+    /// Variables the line sets, names in lowercase for PowerShell.
+    pub vars: HashMap<String, Vec<Val>>,
+    /// A Bash line with `( … )`: a `cd` in it may not last.
+    pub subshell: bool,
 }
 
 /// More to check: a nested shell's command line, a script file, or code.
@@ -66,6 +94,12 @@ pub enum Lang {
 pub struct Facts {
     /// A pip install runs: the workspace venv must exist first.
     pub pip_install: bool,
+    /// It deletes or throws away files in the folder: a checkpoint must be there to undo it.
+    pub deletes: bool,
+    /// It only looks at things in the folder (`approve::read_only`): no checkpoint, no asking.
+    pub read_only: bool,
+    /// What "Always allow" would cover (`approve::kinds`).
+    pub kinds: Vec<String>,
 }
 
 /// What the rules know: the folder and its zones, the mode, the folder's settings.
@@ -82,7 +116,7 @@ pub struct Rules<'a> {
     pub python_guard: bool,
 }
 
-fn refuse(rule: &str, why: impl Into<String>, instead: &str) -> Refusal {
+pub(super) fn refuse(rule: &str, why: impl Into<String>, instead: &str) -> Refusal {
     Refusal { rule: rule.into(), why: why.into(), instead: instead.into() }
 }
 
@@ -228,21 +262,11 @@ impl Rules<'_> {
         }
         Ok(())
     }
-
-    /// Deleting is refused, except in scratch areas.
-    fn deletes(&self, cwd: &Path, targets: &[&str], what: &str) -> Result<(), Refusal> {
-        let targets: Vec<&&str> = targets.iter().filter(|t| !t.trim().is_empty()).collect();
-        if !targets.is_empty() && targets.iter().all(|t| self.zone(cwd, t).0 == Zone::Scratch) {
-            return Ok(());
-        }
-        let first = targets.first().map(|t| self.shown(&self.zone(cwd, t).1)).unwrap_or_else(|| "files".into());
-        Err(refuse("deleting", format!("Auto mode doesn't delete files ({what} {first})."), "leave it, and mention in your final message what could be deleted."))
-    }
 }
 
 // ---- the rule table ----------------------------------------------------------------------
 
-const DELETE: &[&str] = &["remove-item", "rm", "del", "erase", "rd", "rmdir", "unlink", "shred", "srm", "clear-recyclebin", "clear-content", "rimraf", "trash", "del-cli"];
+const DELETE: &[&str] = &["remove-item", "rm", "del", "erase", "rd", "rmdir", "unlink", "shred", "srm", "clear-content", "rimraf", "trash", "del-cli"];
 const WRITE_TARGET: &[&str] = &[
     "set-content", "add-content", "out-file", "new-item", "md", "mkdir", "touch", "tee", "tee-object", "export-csv", "export-clixml", "set-item", "ln", "mklink",
     "new-symboliclink",
@@ -262,9 +286,12 @@ const KILL: &[&str] = &["taskkill", "stop-process", "kill", "killall", "pkill", 
 const UPLOAD_TOOLS: &[&str] = &["scp", "sftp", "ftp", "pscp", "psftp"];
 const INSTALLERS: &[&str] = &["winget", "choco", "scoop", "msiexec"];
 
-/// Checks one command. `cwd` follows `cd`. Nested lines, scripts and code go
+/// Checks one command. `at` follows `cd`. Nested lines, scripts and code go
 /// to `next`.
-pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec<Next>, facts: &mut Facts) -> Result<(), Refusal> {
+pub fn check(r: &Rules, line: &Line, at: &mut Place, c: &Cmd, next: &mut Vec<Next>, facts: &mut Facts, subshell: bool) -> Result<(), Refusal> {
+    let shell = line.shell;
+    let here = at.cwd.clone();
+    let cwd = here.as_path();
     if c.dynamic {
         return Err(unreadable("its command name is computed when it runs"));
     }
@@ -279,16 +306,25 @@ pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec
     if WRAPPERS.contains(&name) {
         let args = strip_wrapper(name, &c.args);
         if let Some(inner) = args.first() {
-            let sub = Cmd { name: base_name(inner), raw: inner.clone(), args: args[1..].to_vec(), writes: c.writes.clone(), reads: c.reads.clone(), dynamic: false };
-            return check(r, cwd, &sub, shell, next, facts);
+            let sub = Cmd { name: base_name(inner), raw: inner.clone(), args: args[1..].to_vec(), dynamic: false, ..c.clone() };
+            if name == "xargs" && DELETE.contains(&sub.name.as_str()) && !r.bypass {
+                return deletes::judge(r, line, &sub, at, true, facts);
+            }
+            return check(r, line, at, &sub, next, facts, subshell);
         }
         return Ok(());
     }
     // Where relative paths start.
     if matches!(name, "cd" | "set-location" | "sl" | "chdir" | "pushd" | "push-location") {
-        if let Some(dir) = c.args.iter().find(|a| !is_flag(a, shell)) {
-            *cwd = paths::resolve(cwd, dir);
+        match c.args.iter().find(|a| !is_flag(a, shell) || a.as_str() == "-") {
+            Some(dir) => at.go(line, dir, subshell),
+            None if shell == Shell::Bash => at.go(line, "~", subshell),
+            None => {}
         }
+        return Ok(());
+    }
+    if matches!(name, "popd" | "pop-location") {
+        at.back();
         return Ok(());
     }
     // Scripts the command runs are read and checked too.
@@ -309,16 +345,35 @@ pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec
 
     let a = split_args(&c.args, shell);
     match name {
+        "clear-recyclebin" => return Err(refuse("deleting outside the folder", "The recycle bin holds the user's files.", "leave it.")),
         n if DELETE.contains(&n) => {
             // Clear-Content and Remove-Item on the registry are system changes.
             if a.words().iter().any(|w| registry(w)) {
                 return Err(system(name));
             }
-            return r.deletes(cwd, &a.words(), "it would delete");
+            return deletes::judge(r, line, c, at, false, facts);
         }
-        "find" if a.has("delete") || c.args.iter().any(|x| x == "rm" || x == "-delete") => return r.deletes(cwd, &[], "find would delete"),
+        "find" => {
+            if c.args.iter().any(|x| x == "-delete") {
+                deletes::judge_find(r, line, &c.args, at, facts)?;
+            }
+            // -exec cmd … ; or +
+            for (i, _) in c.args.iter().enumerate().filter(|(_, x)| matches!(x.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
+                let run: Vec<String> = c.args[i + 1..].iter().take_while(|x| !matches!(x.as_str(), ";" | "+" | "\\;")).cloned().collect();
+                let Some(first) = run.first() else { continue };
+                let sub = Cmd { name: base_name(first), raw: first.clone(), args: run[1..].to_vec(), ..Default::default() };
+                if DELETE.contains(&sub.name.as_str()) {
+                    deletes::judge_find(r, line, &c.args, at, facts)?;
+                } else {
+                    check(r, line, at, &sub, next, facts, subshell)?;
+                }
+            }
+        }
         "cipher" if a.has("w") => return Err(refuse("deleting", "cipher /w wipes free space.", "leave it.")),
-        "robocopy" if a.has("mir") || a.has("purge") => return r.deletes(cwd, &a.pos.iter().skip(1).take(1).map(String::as_str).collect::<Vec<_>>(), "robocopy would remove files in"),
+        "robocopy" if a.has("mir") || a.has("purge") => {
+            let dest: Vec<&str> = a.pos.iter().skip(1).take(1).map(String::as_str).collect();
+            return deletes::judge_words(r, line, &dest, true, at, facts);
+        }
         n if WRITE_TARGET.contains(&n) => {
             if a.words().iter().any(|w| registry(w)) {
                 return Err(system(name));
@@ -355,6 +410,9 @@ pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec
             if MOVES.contains(&n) {
                 for s in sources {
                     let (z, p) = r.zone(cwd, s);
+                    if p.components().any(|x| x.as_os_str().eq_ignore_ascii_case(".git")) && z == Zone::Folder {
+                        return Err(refuse("deleting .git", "Moving the .git folder away takes the repository's history with it.", "leave the .git folder where it is."));
+                    }
                     if z == Zone::Protected {
                         return Err(refuse("deleting", format!("Moving {} would remove it from outside the folder.", p.display()), "copy it into the folder instead."));
                     }
@@ -396,7 +454,7 @@ pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec
             }
         }
         n if UPLOAD_TOOLS.contains(&n) => return Err(upload(n)),
-        "git" => git(r, &c.args)?,
+        "git" => git(r, line, &c.args, at, facts)?,
         "gh" => gh(r, &a)?,
         "npm" | "pnpm" | "yarn" | "bun" => js_pm(r, cwd, name, &a, shell, next)?,
         "cargo" if a.pos.first().map(String::as_str) == Some("install") => return Err(global("cargo install")),
@@ -455,7 +513,7 @@ pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec
             }
             if !file.is_empty() {
                 let sub = Cmd { name: base_name(file), raw: file.to_string(), args, ..Default::default() };
-                return check(r, cwd, &sub, shell, next, facts);
+                return check(r, line, at, &sub, next, facts, subshell);
             }
         }
         "reg" if !matches!(a.pos.first().map(|s| s.to_lowercase()).as_deref(), Some("query" | "export")) => return Err(system("reg")),
@@ -477,7 +535,7 @@ pub fn check(r: &Rules, cwd: &mut PathBuf, c: &Cmd, shell: Shell, next: &mut Vec
 }
 
 /// A .NET call: deleting, writing, the registry, compiling code.
-pub fn check_member(r: &Rules, m: &Member) -> Result<(), Refusal> {
+pub fn check_member(r: &Rules, line: &Line, m: &Member, at: &Place, facts: &mut Facts) -> Result<(), Refusal> {
     let t = m.target.to_lowercase();
     let member = m.member.to_lowercase();
     if t.contains("protecteddata") && member.contains("unprotect") {
@@ -488,7 +546,11 @@ pub fn check_member(r: &Rules, m: &Member) -> Result<(), Refusal> {
     }
     let io = t.contains("io.file") || t.contains("io.directory") || t.contains("io.fileinfo") || t.contains("io.directoryinfo");
     if member == "delete" || (io && member.starts_with("delete")) {
-        return Err(refuse("deleting", format!("Auto mode doesn't delete files ({}).", m.text), "leave it, and mention what could be deleted."));
+        // [IO.File]::Delete('a.txt'): judged by its path. $x.Delete(): nobody knows.
+        return match deletes::member_target(&m.text).filter(|_| io && member == "delete") {
+            Some(word) => deletes::judge_words(r, line, &[&word], false, at, facts),
+            None => Err(refuse("unclear delete", format!("Relay can't tell what this would delete ({}).", m.text), "use Remove-Item with the path written out.")),
+        };
     }
     if t.contains("environment") && member == "setenvironmentvariable" && (m.text.contains("Machine") || m.text.contains("User")) {
         return Err(system("a lasting environment variable"));
@@ -550,6 +612,11 @@ fn strip_wrapper<'a>(name: &str, args: &'a [String]) -> &'a [String] {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
+        // xargs -I {} rm {}
+        if name == "xargs" && matches!(a.as_str(), "-I" | "-n" | "-P" | "-d" | "-L" | "-s" | "-a" | "-E") {
+            i += 2;
+            continue;
+        }
         let assignment = a.contains('=') && !a.starts_with('-') && a.split('=').next().is_some_and(|k| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         if a.starts_with('-') || (name != "xargs" && assignment) || (name == "timeout" && a.chars().next().is_some_and(|c| c.is_ascii_digit())) {
             i += 1;
@@ -566,28 +633,60 @@ fn strip_wrapper<'a>(name: &str, args: &'a [String]) -> &'a [String] {
         }
         break;
     }
-    &args[i..]
+    &args[i.min(args.len())..]
 }
 
-fn git(r: &Rules, args: &[String]) -> Result<(), Refusal> {
+/// Git. Throwing away changes in the folder's files is fine (a checkpoint
+/// brings them back); losing history isn't.
+fn git(r: &Rules, line: &Line, args: &[String], at: &Place, facts: &mut Facts) -> Result<(), Refusal> {
     // Skip global options: -C dir, -c k=v, --git-dir=…
     let mut i = 0;
+    let mut place = at.clone();
+    let mut elsewhere = false;
     while i < args.len() && args[i].starts_with('-') {
+        if args[i] == "-C" {
+            if let Some(dir) = args.get(i + 1) {
+                place.go(line, dir, false);
+            }
+        }
+        elsewhere |= args[i].starts_with("--git-dir") || args[i].starts_with("--work-tree");
         i += if matches!(args[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") { 2 } else { 1 };
     }
     let Some(sub) = args.get(i).map(|s| s.to_lowercase()) else { return Ok(()) };
     let rest: Vec<&str> = args[i + 1..].iter().map(String::as_str).collect();
     let has = |f: &str| rest.contains(&f);
-    let destructive = |what: &str| Err(refuse("destructive git", format!("git {what} can throw away work."), "leave the repository as it is and tell the user."));
+    let destructive = |what: &str| Err(refuse("destructive git", format!("git {what} can throw away history or work that can't be brought back."), "leave the repository as it is and tell the user."));
     if r.bypass {
         return Ok(());
     }
+    // Paths after `--`, or the plain words.
+    let named: Vec<&str> = match rest.iter().position(|a| *a == "--") {
+        Some(i) => rest[i + 1..].to_vec(),
+        None => rest.iter().copied().filter(|a| !a.starts_with('-')).collect(),
+    };
+    // Discards changes in files: they must all be in the folder.
+    let mut discards = |what: &str, paths: &[&str]| -> Result<(), Refusal> {
+        let out = || refuse("destructive git", format!("git {what} here would change files outside {}.", r.folder.display()), "leave the repository as it is and tell the user.");
+        if elsewhere || place.lost() {
+            return Err(out());
+        }
+        let inside = |p: &Path| paths::within(p, r.folder);
+        let whole = place.folders().iter().all(|p| repo_root(p).is_some_and(|root| inside(&root)));
+        let by_path = !paths.is_empty() && paths.iter().all(|p| !p.starts_with(':') && !p.contains(['$', '%', '`', '…']) && place.folders().iter().all(|at| inside(&paths::resolve(at, p))));
+        if !whole && !by_path {
+            return Err(out());
+        }
+        facts.deletes = true;
+        Ok(())
+    };
     match sub.as_str() {
-        "clean" => destructive("clean"),
-        "reset" if has("--hard") || has("--merge") => destructive("reset --hard"),
-        "checkout" if has("--") || has(".") || has("-f") || has("--force") || has("-p") => destructive("checkout of files"),
-        "switch" if has("--discard-changes") || has("-f") || has("--force") => destructive("switch --discard-changes"),
-        "restore" if !(has("--staged") && !has("--worktree") && !has("-W")) => destructive("restore"),
+        // -ff also deletes repositories inside this one.
+        "clean" if rest.iter().filter(|a| a.starts_with('-') && !a.starts_with("--")).map(|a| a.matches('f').count()).sum::<usize>() + rest.iter().filter(|a| **a == "--force").count() > 1 => destructive("clean -ff"),
+        "clean" => discards("clean", if named.is_empty() { &["."] } else { &named }),
+        "reset" if has("--hard") || has("--merge") => discards("reset --hard", &[]),
+        "checkout" if has("--") || has(".") || has("-f") || has("--force") || has("-p") => discards("checkout", if has("--") || has(".") { &named } else { &[] }),
+        "switch" if has("--discard-changes") || has("-f") || has("--force") => discards("switch", &[]),
+        "restore" if !(has("--staged") && !has("--worktree") && !has("-W")) => discards("restore", &named),
         "stash" if matches!(rest.first(), Some(&"drop") | Some(&"clear")) => destructive("stash drop"),
         "branch" if has("-D") || (has("--delete") && has("--force")) => destructive("branch -D"),
         "filter-branch" | "filter-repo" => destructive(&sub),
@@ -595,7 +694,12 @@ fn git(r: &Rules, args: &[String]) -> Result<(), Refusal> {
         "prune" => destructive("prune"),
         "reflog" if has("expire") || has("delete") => destructive("reflog expire"),
         "update-ref" if has("-d") => destructive("update-ref -d"),
-        "rm" if !has("--cached") => Err(refuse("deleting", "git rm deletes files.", "use git rm --cached to stop tracking a file, or leave it.")),
+        "rm" if !has("--cached") => {
+            if elsewhere {
+                return destructive("rm");
+            }
+            deletes::judge_words(r, line, &named, false, &place, facts)
+        }
         "push" => {
             if rest.iter().any(|a| matches!(*a, "-f" | "--force" | "--force-with-lease" | "--mirror" | "--delete" | "-d") || a.starts_with("--force") || a.starts_with('+')) {
                 return Err(refuse("destructive git", "A force push (or deleting a remote branch) can overwrite other people's work.", "leave it for the user."));
@@ -604,6 +708,11 @@ fn git(r: &Rules, args: &[String]) -> Result<(), Refusal> {
         }
         _ => Ok(()),
     }
+}
+
+/// The repository a folder is in: the nearest one up with a `.git`.
+fn repo_root(p: &Path) -> Option<PathBuf> {
+    p.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
 }
 
 fn gh(r: &Rules, a: &Args) -> Result<(), Refusal> {
@@ -836,15 +945,17 @@ pub fn judge_line_in(r: &Rules, shell: Shell, line: &str, cwd: &Path) -> Result<
         match item {
             Next::Line(sh, text) => {
                 let parsed = parse_line(sh, &text).map_err(|e| unreadable(&e))?;
+                let line = Line { cmds: &parsed.cmds, vars: &parsed.vars, shell: sh };
+                let mut at = Place::new(&cwd);
                 for m in &parsed.members {
-                    check_member(r, m)?;
+                    check_member(r, &line, m, &at, &mut facts)?;
                 }
-                let mut cwd = cwd;
-                let mut next = Vec::new();
                 for c in &parsed.cmds {
-                    check(r, &mut cwd, c, sh, &mut next, &mut facts)?;
+                    at.next(c.and);
+                    let mut next = Vec::new();
+                    check(r, &line, &mut at, c, &mut next, &mut facts, parsed.subshell)?;
+                    queue.extend(next.into_iter().map(|n| (n, at.cwd.clone(), depth + 1)));
                 }
-                queue.extend(next.into_iter().map(|n| (n, cwd.clone(), depth + 1)));
             }
             Next::Script(sh, path) => {
                 r.no_credentials(&cwd, &[&path.to_string_lossy()])?;
@@ -857,7 +968,7 @@ pub fn judge_line_in(r: &Rules, shell: Shell, line: &str, cwd: &Path) -> Result<
             }
             // Guarded Python is judged as it runs.
             Next::Code(Lang::Python, _) if r.python_guard => {}
-            Next::Code(lang, code) => check_code(r, lang, &code)?,
+            Next::Code(lang, code) => check_code(r, lang, &code, &cwd, &cwd, &mut facts)?,
             Next::CodeFile(lang, path) => {
                 let path = if lang == Lang::Node { node_file(&path) } else { path };
                 r.no_credentials(&cwd, &[&path.to_string_lossy()])?;
@@ -865,7 +976,8 @@ pub fn judge_line_in(r: &Rules, shell: Shell, line: &str, cwd: &Path) -> Result<
                     continue;
                 }
                 let text = read_source(&path)?;
-                check_code(r, lang, &text)?;
+                let dir = path.parent().unwrap_or(&cwd).to_path_buf();
+                check_code(r, lang, &text, &dir, &cwd, &mut facts)?;
             }
         }
     }
@@ -876,20 +988,15 @@ pub fn judge_line_in(r: &Rules, shell: Shell, line: &str, cwd: &Path) -> Result<
 
 /// Python and Node code read before it runs (Python's runtime guard, where it
 /// loads, judges the rest as it runs).
-pub fn check_code(r: &Rules, lang: Lang, code: &str) -> Result<(), Refusal> {
+pub fn check_code(r: &Rules, lang: Lang, code: &str, dir: &Path, cwd: &Path, facts: &mut Facts) -> Result<(), Refusal> {
     if r.bypass {
         return Ok(());
     }
-    let deletes: &[&str] = match lang {
-        Lang::Python | Lang::PythonBare => &["os.remove(", "os.unlink(", "shutil.rmtree(", "os.rmdir(", "os.removedirs(", ".unlink(", ".rmdir(", "send2trash"],
-        Lang::Node => &["fs.rm(", "fs.rmSync(", "fs.unlink(", "fs.unlinkSync(", "fs.rmdir(", "fs.rmdirSync(", ".rm(", "rimraf", "fs.promises.rm", "fs-extra", "unlinkSync(", "rmSync("],
-    };
-    if let Some(d) = deletes.iter().find(|d| code.contains(*d)) {
-        return Err(refuse("deleting", format!("This code deletes files ({}).", d.trim_end_matches('(')), "leave the files, and mention what could be deleted."));
-    }
+    deletes::judge_code(r, lang == Lang::Node, code, dir, cwd, facts)?;
     let spawns: &[&str] = match lang {
         Lang::Python | Lang::PythonBare => &["subprocess", "os.system(", "os.popen(", "os.exec", "os.spawn", "pty.spawn"],
-        Lang::Node => &["child_process", "execSync(", "spawnSync(", "exec(", "spawn(", "execFile("],
+        // Node starts programs only through these (`exec(` alone is mostly a regular expression's).
+        Lang::Node => &["child_process", "execa", "zx/globals", "Bun.spawn", "Deno.Command", "Deno.run"],
     };
     if let Some(s) = spawns.iter().find(|s| code.contains(*s)) {
         return Err(refuse("hidden code", format!("This code starts other programs ({}), which Auto can't check from here.", s.trim_end_matches('(')), "run those commands with the shell tools instead."));
@@ -972,6 +1079,8 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
     let mut heredoc: Option<String> = None;
+    // The command a single `|` came after, and whether `&&` did.
+    let mut link: (Option<usize>, bool) = (None, false);
     let finish_word = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>, redirect: &mut Option<bool>, writes: &mut Vec<String>, reads: &mut Vec<String>| {
         if *in_word {
             match redirect.take() {
@@ -982,23 +1091,39 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
             *in_word = false;
         }
     };
-    let flush = |words: &mut Vec<String>, writes: &mut Vec<String>, reads: &mut Vec<String>, out: &mut Parsed| {
+    let flush = |words: &mut Vec<String>, writes: &mut Vec<String>, reads: &mut Vec<String>, out: &mut Parsed, link: &mut (Option<usize>, bool)| {
+        let (up, and) = std::mem::take(link);
+        let up = up.map(Up::Cmd);
         // VAR=value before a command only sets the environment.
-        let start = words.iter().position(|w| !(w.contains('=') && w.split('=').next().is_some_and(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))).unwrap_or(words.len());
-        let ws: Vec<String> = words.drain(..).skip(start).collect();
+        let start = words.iter().position(|w| assignment(w).is_none()).unwrap_or(words.len());
+        let ws: Vec<String> = words.drain(..).enumerate().filter_map(|(i, w)| if i < start { assign(&w, out); None } else { Some(w) }).collect();
         if let Some((first, rest)) = ws.split_first() {
-            if !matches!(first.as_str(), "{" | "}" | "!" | "if" | "then" | "else" | "fi" | "do" | "done" | "while" | "for" | "in") {
-                out.cmds.push(Cmd { name: base_name(first), raw: first.clone(), args: rest.to_vec(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: first.starts_with('$') });
-                return;
+            // What loops put in their variable.
+            if first == "for" && rest.get(1).is_some_and(|w| w == "in") {
+                let vals = rest[2..].iter().map(|w| val_of(w));
+                out.vars.entry(rest[0].clone()).or_default().extend(vals);
+            }
+            if let Some(i) = ws.iter().position(|w| w == "read").filter(|i| *i <= 2) {
+                let val = match &up {
+                    Some(Up::Cmd(n)) => Val::From(*n),
+                    _ => Val::Unknown,
+                };
+                for name in ws[i + 1..].iter().filter(|w| !w.starts_with('-')) {
+                    out.vars.entry(name.clone()).or_default().push(val.clone());
+                }
+            }
+            if matches!(first.as_str(), "export" | "local" | "declare" | "readonly" | "typeset") {
+                rest.iter().for_each(|w| assign(w, out));
             }
             // Keywords: the words after them still form a command.
-            if rest.len() > 0 && matches!(first.as_str(), "then" | "else" | "do" | "!") {
-                out.cmds.push(Cmd { name: base_name(&rest[0]), raw: rest[0].clone(), args: rest[1..].to_vec(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: rest[0].starts_with('$') });
+            let skip = ws.iter().take_while(|w| matches!(w.as_str(), "{" | "!" | "if" | "elif" | "then" | "else" | "while" | "until" | "do" | "time") || assignment(w).is_some()).count();
+            if let Some(name) = ws.get(skip).filter(|w| !matches!(w.as_str(), "}" | "fi" | "done" | "for" | "in" | "case" | "esac" | "select" | "function")) {
+                out.cmds.push(Cmd { name: base_name(name), raw: name.clone(), args: ws[skip + 1..].to_vec(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: name.starts_with('$'), up, block: None, and });
                 return;
             }
         }
         if !writes.is_empty() || !reads.is_empty() {
-            out.cmds.push(Cmd { name: String::new(), raw: String::new(), args: Vec::new(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: false });
+            out.cmds.push(Cmd { name: String::new(), raw: String::new(), args: Vec::new(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: false, up, block: None, and });
         }
     };
     while i < chars.len() {
@@ -1007,7 +1132,7 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
         if c == '\n' {
             if let Some(delim) = heredoc.take() {
                 finish_word(&mut word, &mut in_word, &mut words, &mut redirect, &mut writes, &mut reads);
-                flush(&mut words, &mut writes, &mut reads, out);
+                flush(&mut words, &mut writes, &mut reads, out, &mut link);
                 let rest: String = chars[i + 1..].iter().collect();
                 let mut consumed = 0;
                 let mut found = false;
@@ -1049,8 +1174,9 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
                     }
                     if chars[j] == '$' && chars.get(j + 1) == Some(&'(') {
                         let end = close_paren(&chars, j + 1).ok_or("an unclosed $(")?;
+                        let before = out.cmds.len();
                         bash_into(&chars[j + 2..end].iter().collect::<String>(), out, depth + 1)?;
-                        word.push_str("$(…)");
+                        word.push_str(&output_of(before, out));
                         j = end + 1;
                         continue;
                     }
@@ -1073,11 +1199,12 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
             '$' if chars.get(i + 1) == Some(&'(') => {
                 let end = close_paren(&chars, i + 1).ok_or("an unclosed $(")?;
                 let inner: String = chars[i + 2..end].iter().collect();
+                let before = out.cmds.len();
                 // $(( arithmetic )) isn't a command.
                 if !inner.starts_with('(') {
                     bash_into(&inner, out, depth + 1)?;
                 }
-                word.push_str("$(…)");
+                word.push_str(&output_of(before, out));
                 in_word = true;
                 i = end + 1;
             }
@@ -1104,8 +1231,18 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
                     continue;
                 }
                 finish_word(&mut word, &mut in_word, &mut words, &mut redirect, &mut writes, &mut reads);
-                flush(&mut words, &mut writes, &mut reads, out);
-                i += if (c == '|' || c == '&') && chars.get(i + 1) == Some(&c) { 2 } else { 1 };
+                out.subshell |= c == '(';
+                let (before, waiting) = (out.cmds.len(), link.clone());
+                flush(&mut words, &mut writes, &mut reads, out, &mut link);
+                let double = chars.get(i + 1) == Some(&c);
+                link = match c {
+                    '|' if !double => (out.cmds.len().checked_sub(1).filter(|_| out.cmds.len() > before), false),
+                    '&' if double => (None, true),
+                    // `cd x &&` with the next command on its own line.
+                    '\n' if out.cmds.len() == before => waiting,
+                    _ => (None, false),
+                };
+                i += if (c == '|' || c == '&') && double { 2 } else { 1 };
             }
             '>' | '<' => {
                 // A digit right before (2>) belongs to the operator.
@@ -1169,8 +1306,36 @@ fn bash_into(src: &str, out: &mut Parsed, depth: usize) -> Result<(), String> {
     if redirect.is_some() {
         return Err("a redirection with no target".into());
     }
-    flush(&mut words, &mut writes, &mut reads, out);
+    flush(&mut words, &mut writes, &mut reads, out, &mut link);
     Ok(())
+}
+
+/// `NAME=value`, split.
+fn assignment(w: &str) -> Option<(&str, &str)> {
+    w.split_once('=').filter(|(k, _)| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn assign(w: &str, out: &mut Parsed) {
+    if let Some((k, v)) = assignment(w) {
+        let val = val_of(v);
+        out.vars.entry(k.to_string()).or_default().push(val);
+    }
+}
+
+/// A word as a variable's value: text, or a whole `$(…)`.
+fn val_of(w: &str) -> Val {
+    match w.strip_prefix("$(…").and_then(|r| r.strip_suffix(')')) {
+        Some(n) => n.parse().map_or(Val::Unknown, Val::From),
+        None => Val::Text(w.to_string()),
+    }
+}
+
+/// What stands for `$( … )` in a word: `$(…4)` is what command 4 puts out.
+fn output_of(before: usize, out: &Parsed) -> String {
+    match out.cmds.len() {
+        n if n > before => format!("$(…{})", n - 1),
+        _ => "$(…)".into(),
+    }
 }
 
 fn close_paren(chars: &[char], open: usize) -> Option<usize> {
@@ -1225,7 +1390,9 @@ pub fn parse_cmd(src: &str) -> Result<Parsed, String> {
             *in_word = false;
         }
     };
-    let flush = |words: &mut Vec<String>, writes: &mut Vec<String>, reads: &mut Vec<String>, out: &mut Parsed| {
+    let mut and = false;
+    let flush = |words: &mut Vec<String>, writes: &mut Vec<String>, reads: &mut Vec<String>, out: &mut Parsed, and: &mut bool| {
+        let and = std::mem::take(and);
         let mut ws: Vec<String> = std::mem::take(words);
         // @echo off, @cmd
         if let Some(f) = ws.first_mut() {
@@ -1234,10 +1401,38 @@ pub fn parse_cmd(src: &str) -> Result<Parsed, String> {
             }
         }
         ws.retain(|w| !w.is_empty());
+        // `do cmd`, `else cmd`, `if exist x cmd`: the command after them.
+        while let Some(first) = ws.first().map(|w| w.to_lowercase()) {
+            let skip = match first.as_str() {
+                "do" | "else" => 1,
+                "if" => {
+                    let mut i = 1;
+                    while ws.get(i).is_some_and(|w| w.eq_ignore_ascii_case("not") || w.eq_ignore_ascii_case("/i")) {
+                        i += 1;
+                    }
+                    match ws.get(i).map(|w| w.to_lowercase()).as_deref() {
+                        Some("exist" | "defined" | "errorlevel" | "cmdextversion") => i + 2,
+                        Some(w) if w.contains("==") && !w.ends_with("==") => i + 1,
+                        _ if ws.get(i + 1).is_some_and(|w| w == "==" || ["equ", "neq", "lss", "leq", "gtr", "geq"].contains(&w.to_lowercase().as_str())) => i + 3,
+                        _ => i + 1,
+                    }
+                }
+                _ => break,
+            };
+            ws.drain(..skip.min(ws.len()));
+        }
         if let Some((first, rest)) = ws.split_first() {
             let l = first.to_lowercase();
+            if l == "set" {
+                if let Some((k, v)) = rest.join(" ").split_once('=') {
+                    let asked = k.to_lowercase().starts_with("/p") || k.to_lowercase().starts_with("/a");
+                    let k = k.trim_start_matches(['/', 'p', 'P', 'a', 'A']).trim();
+                    let k = if asked { k } else { rest[0].split('=').next().unwrap_or("").trim() };
+                    out.vars.entry(k.to_lowercase()).or_default().push(if asked { Val::Unknown } else { Val::Text(v.trim().to_string()) });
+                }
+            }
             if !matches!(l.as_str(), "rem" | "::" | "echo." | "goto" | "setlocal" | "endlocal") && !l.starts_with(':') {
-                out.cmds.push(Cmd { name: base_name(first), raw: first.clone(), args: rest.to_vec(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: first.starts_with('%') && first.ends_with('%') });
+                out.cmds.push(Cmd { name: base_name(first), raw: first.clone(), args: rest.to_vec(), writes: std::mem::take(writes), reads: std::mem::take(reads), dynamic: first.starts_with('%') && first.ends_with('%'), up: None, block: None, and });
                 return;
             }
         }
@@ -1270,7 +1465,8 @@ pub fn parse_cmd(src: &str) -> Result<Parsed, String> {
             }
             '&' | '|' | '(' | ')' | '\n' | '\r' => {
                 end_word(&mut word, &mut in_word, &mut words, &mut redirect, &mut writes, &mut reads);
-                flush(&mut words, &mut writes, &mut reads, &mut out);
+                flush(&mut words, &mut writes, &mut reads, &mut out, &mut and);
+                and = c == '&' && chars.get(i + 1) == Some(&c);
                 i += if (c == '&' || c == '|') && chars.get(i + 1) == Some(&c) { 2 } else { 1 };
             }
             '>' | '<' => {
@@ -1306,7 +1502,7 @@ pub fn parse_cmd(src: &str) -> Result<Parsed, String> {
         return Err("an unclosed quote".into());
     }
     end_word(&mut word, &mut in_word, &mut words, &mut redirect, &mut writes, &mut reads);
-    flush(&mut words, &mut writes, &mut reads, &mut out);
+    flush(&mut words, &mut writes, &mut reads, &mut out, &mut and);
     Ok(out)
 }
 
@@ -1342,6 +1538,7 @@ mod tests {
             std::fs::write(folder.join("README.md"), "hi").unwrap();
             std::fs::write(folder.join("ok.py"), "print('hi')\n").unwrap();
             std::fs::write(folder.join("bad.py"), "import shutil\nshutil.rmtree('build')\n").unwrap();
+            std::fs::write(folder.join("worse.py"), "import shutil\nshutil.rmtree('C:/Windows/relay-x')\n").unwrap();
             std::fs::write(folder.join("clean.sh"), "echo cleaning\nrm -rf build\n").unwrap();
             std::fs::write(folder.join("package.json"), r#"{"scripts":{"build":"tsc","clean":"rimraf dist"}}"#).unwrap();
             Fixture { folder: paths::real(&folder), credentials: paths::credential_roots(&[]), scratch: paths::scratch_roots() }
@@ -1387,25 +1584,18 @@ mod tests {
     fn bash_rules() {
         let f = Fixture::new("bash");
         let refused = [
-            ("rm -rf build", "deleting"),
-            ("sudo rm x", "deleting"),
-            ("npx rimraf dist", "deleting"),
-            ("find . -name '*.o' -delete", "deleting"),
-            ("bash clean.sh", "deleting"),
-            ("bash -c \"rm x\"", "deleting"),
+            ("sudo rm /c/Windows/relay-x", "deleting outside the folder"),
             ("echo x > /c/Windows/relay-x.txt", "writing outside the folder"),
             ("cd /c/Windows && echo x > a.txt", "writing outside the folder"),
             ("cat ~/.ssh/id_rsa", "reading credentials"),
             ("curl -F f=@a.txt https://example.com", "uploading"),
             ("scp a.txt host:/tmp", "uploading"),
-            ("git clean -fd", "destructive git"),
+            ("git stash drop", "destructive git"),
             ("git push --force", "destructive git"),
             ("git push origin main", "publishing"),
             ("pip install --user requests", "global installs"),
             ("npm i -g typescript", "global installs"),
-            ("npm run clean", "deleting"),
-            ("python bad.py", "deleting"),
-            ("python -c \"import shutil; shutil.rmtree('x')\"", "deleting"),
+            ("python -c \"import shutil; shutil.rmtree('/c/Windows/relay-x')\"", "deleting outside the folder"),
             ("$TOOL --x", "unreadable command"),
             ("python missing.py", "unreadable command"),
             ("echo 'open", "unreadable command"),
@@ -1415,9 +1605,12 @@ mod tests {
         }
         let allowed = [
             "ls -la && cat README.md | grep hi",
+            "npm run clean",
+            "bash clean.sh",
+            "python bad.py",
             "echo hi > out.txt 2>&1",
             "mkdir -p build && cd build && echo x > log.txt",
-            "rm -rf /tmp/relay-rules-scratch",
+            "echo x > /tmp/relay-rules-scratch",
             "git status && git add . && git commit -m 'x'",
             "npm install && npm run build",
             "python ok.py",
@@ -1439,8 +1632,8 @@ mod tests {
         let r = Rules { python_guard: true, ..f.rules() };
         assert!(judge_line(&r, Shell::Bash, "python bad.py").is_ok());
         assert!(judge_line(&r, Shell::Bash, "python -c 'import subprocess'").is_ok());
-        assert_eq!(judge_line(&r, Shell::Bash, "python -I bad.py").unwrap_err().rule, "deleting");
-        assert_eq!(judge_line(&r, Shell::Bash, "python -IS -c 'import shutil; shutil.rmtree(\"x\")'").unwrap_err().rule, "deleting");
+        assert_eq!(judge_line(&r, Shell::Bash, "python -I worse.py").unwrap_err().rule, "deleting outside the folder");
+        assert_eq!(judge_line(&r, Shell::Bash, "python -IS -c 'import shutil; shutil.rmtree(\"/c/Windows/relay-x\")'").unwrap_err().rule, "deleting outside the folder");
         assert_eq!(judge_line(&r, Shell::Bash, "python ~/.ssh/x.py").unwrap_err().rule, "reading credentials");
         // Bypass: only credentials.
         let r = Rules { bypass: true, ..f.rules() };
@@ -1452,11 +1645,9 @@ mod tests {
     fn cmd_rules() {
         let f = Fixture::new("cmd");
         for (line, rule) in [
-            ("del /s /q build", "deleting"),
-            ("rd /s /q build", "deleting"),
             ("echo x > C:\\Windows\\relay-x.txt", "writing outside the folder"),
             ("reg add HKCU\\Software\\x /v a /d 1", "system changes"),
-            ("cmd /c del x", "deleting"),
+            ("cmd /c del C:\\Windows\\relay-x", "deleting outside the folder"),
             ("type %USERPROFILE%\\.ssh\\id_rsa", "reading credentials"),
             ("taskkill /im node.exe /f", "stopping processes"),
         ] {
@@ -1475,12 +1666,7 @@ mod tests {
         let set_docs = format!("Set-Content -Path '{docs}' -Value hi");
         let redirect_docs = format!("'hi' > '{docs}'");
         for (line, rule) in [
-            ("Remove-Item -Recurse -Force build", "deleting"),
-            ("rm .\\x.txt", "deleting"),
-            ("ri x", "deleting"),
-            ("Get-ChildItem *.log | Remove-Item", "deleting"),
-            ("[IO.File]::Delete('a.txt')", "deleting"),
-            ("powershell -Command \"Remove-Item x\"", "deleting"),
+            ("ri C:\\Windows\\relay-x", "deleting outside the folder"),
             (set_docs.as_str(), "writing outside the folder"),
             (redirect_docs.as_str(), "writing outside the folder"),
             ("Get-Content ~/.ssh/id_rsa", "reading credentials"),
@@ -1506,7 +1692,7 @@ mod tests {
             "npm install",
             "'hi' > out.txt",
             "New-Item -ItemType Directory -Path out",
-            "Remove-Item $env:TEMP\\relay-rules-scratch.txt",
+            "Set-Content $env:TEMP\\relay-rules-scratch.txt x",
             "cargo build --release 2>&1 | Select-Object -Last 5",
             "Invoke-WebRequest https://example.com -OutFile page.html",
             "Get-ChildItem | ForEach-Object { $_.Name } | Out-File names.txt",

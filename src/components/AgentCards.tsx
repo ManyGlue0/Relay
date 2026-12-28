@@ -28,12 +28,15 @@ import { spring } from "../lib/motion";
 import { useStore } from "../lib/store";
 import { useShallow } from "zustand/react/shallow";
 import { seconds } from "../lib/time";
+import { MessageFiles } from "./Attachments";
 import { Markdown } from "./Markdown";
 import { Button, IconButton } from "./ui";
 
 type ToolPart = Extract<Part, { type: "tool" }>;
 
 const STATUS: Record<string, { label: string; icon: React.ReactNode }> = {
+  writing: { label: "Writing", icon: <Loader size={14} className="spin" /> },
+  queued: { label: "Up next", icon: <Circle size={14} /> },
   approval: { label: "Waiting for you", icon: <ShieldQuestion size={14} /> },
   running: { label: "Running", icon: <Loader size={14} className="spin" /> },
   done: { label: "Done", icon: <CircleCheck size={14} /> },
@@ -98,10 +101,20 @@ const EDITS = new Set(["write_file", "edit_file", "delete_path"]);
 const SHELLS = new Set(["powershell", "bash", "cmd"]);
 
 export function AgentToolCard({ part, messageId }: { part: ToolPart; messageId: string }) {
-  if (part.tool === "ask_user") return <QuestionCard part={part} />;
+  if (part.tool === "ask_user") return part.status === "writing" || part.status === "queued" ? <Preparing text="Writing a question for you…" /> : <QuestionCard part={part} />;
+  if (part.tool === "todo" && (part.status === "writing" || part.status === "queued")) return <Preparing text="Updating the to-do list…" />;
   if (part.tool === "todo") return <TodoCard part={part} />;
   if (part.tool === "summarize") return <SummaryDivider part={part} />;
   return <StepCard part={part} messageId={messageId} />;
+}
+
+function Preparing({ text }: { text: string }) {
+  return (
+    <div className="todo-line">
+      <Loader size={13} className="spin" />
+      <span>{text}</span>
+    </div>
+  );
 }
 
 /** Where a long session was summarized to save context: everything above
@@ -166,9 +179,12 @@ function StepCard({ part, messageId }: { part: ToolPart; messageId: string }) {
   if (command && part.status === "done" && detail.process != null) st = { label: `In the background · ${detail.process}`, icon: <Activity size={14} /> };
   else if (command && (part.status === "done" || part.status === "error") && detail.timedOut) st = { label: "Timed out", icon: <CircleAlert size={14} /> };
   else if (command && part.status === "error" && detail.exit != null) st = { label: `Exit ${detail.exit}`, icon: <CircleAlert size={14} /> };
+  const writing = part.status === "writing" ? detail.writing : undefined;
+  if (writing && writing.lines > 1) st = { label: `Writing · ${writing.lines} lines`, icon: st.icon };
+  if (detail.skipped) st = { label: "Skipped", icon: <CircleSlash size={14} /> };
   const asking = part.status === "approval";
   const diff = detail.diff;
-  const showDiff = !!diff && (asking || part.status === "done") && diff.hunks.length > 0;
+  const showDiff = !!diff && (asking || (open && part.status === "done")) && diff.hunks.length > 0;
   const restorable = detail.checkpoint != null && part.status !== "running" && part.status !== "denied";
   const decide = (d: ToolDecision) => void useStore.getState().decideTool(messageId, part.id, d);
   const head = (
@@ -204,8 +220,8 @@ function StepCard({ part, messageId }: { part: ToolPart; messageId: string }) {
     </>
   );
   return (
-    <div className={`tool-card agent-card ${part.status}`}>
-      {asking ? (
+    <div className={`tool-card agent-card ${part.status} ${part.status === "done" || detail.skipped ? "slim" : ""}`}>
+      {asking || part.status === "writing" || part.status === "queued" ? (
         // Nothing to open while it waits: everything it asks about is showing.
         <div className="tool-head still">{head}</div>
       ) : (
@@ -216,7 +232,8 @@ function StepCard({ part, messageId }: { part: ToolPart; messageId: string }) {
           </motion.span>
         </button>
       )}
-      {command && (asking || open) && <CommandLine shell={f.verb} text={commandText} />}
+      {writing?.tail && !command && <pre className="writing-tail">{writing.tail}</pre>}
+      {command && (asking || open || (part.status === "writing" && commandText)) && <CommandLine shell={f.verb} text={commandText} />}
       {showDiff && <DiffView rows={diff.hunks} truncated={diff.truncated} />}
       {command && !asking && (open || part.status === "running") && <Terminal text={detail.output ?? ""} live={part.status === "running"} />}
       {part.status === "blocked" && detail.blocked && (
@@ -237,6 +254,11 @@ function StepCard({ part, messageId }: { part: ToolPart; messageId: string }) {
             <Button variant="ghost" onClick={() => decide("deny")}>
               Deny
             </Button>
+            {!!detail.always?.length && (
+              <Button variant="default" onClick={() => decide("always")} title="It stops asking in this folder, with any options. Change it in Settings → Agent">
+                Always allow <span className="mono-label">{detail.always.join(", ")}</span>
+              </Button>
+            )}
             {EDITS.has(part.tool) && !detail.note && !command && (
               <Button variant="default" onClick={() => decide("edits")} title="Switch this session to Accept edits: file changes in the folder stop asking">
                 Accept edits from now
@@ -248,10 +270,11 @@ function StepCard({ part, messageId }: { part: ToolPart; messageId: string }) {
           </div>
         </div>
       )}
-      {open && !asking && !command && (
+      {open && !asking && !command && !(diff && part.status === "done") && (
         <div className="tool-body">
           {explained && <div className="tool-label">{`${f.verb} ${f.name}`}</div>}
-          {part.result != null && <pre className="tool-result">{part.result || "(empty)"}</pre>}
+          {detail.image && <MessageFiles files={[detail.image]} />}
+          {part.result != null && !detail.image && <pre className="tool-result">{part.result || "(empty)"}</pre>}
           {part.result == null && <pre className="tool-args">{part.arguments}</pre>}
         </div>
       )}

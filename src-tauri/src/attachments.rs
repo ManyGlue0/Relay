@@ -35,7 +35,7 @@ const MAX_FRAMES: usize = 16;
 /// Memory the PDF reader process may use.
 const PDF_READER_MEMORY: usize = 1024 * 1024 * 1024;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment {
     pub id: String,

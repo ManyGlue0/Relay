@@ -2,7 +2,9 @@
 //! by the user or a workspace Relay makes (`<data>\workspaces\<session id>`).
 //! See docs/design/agent-mode.md.
 
+pub mod approve;
 pub mod checkpoints;
+pub mod deletes;
 pub mod diff;
 pub mod files;
 pub mod guard;
@@ -61,6 +63,11 @@ impl Ctx {
 
     pub fn zone(&self, p: &Path) -> paths::Zone {
         paths::zone(p, &self.folder, &self.credentials, &self.scratch)
+    }
+
+    /// Whether a path, as the model wrote it, is in the session's folder.
+    pub fn in_folder(&self, raw: &str) -> bool {
+        self.zone(&paths::resolve(&self.folder, raw)) == paths::Zone::Folder
     }
 
     /// The session's mode now (it can change mid-reply).
@@ -254,7 +261,7 @@ fn file_specs() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (
             "read_file",
-            "Reads a text file, with line numbers. Long files come in parts: pass offset (the first line, from 1) and limit (how many lines) to read on.",
+            "Reads a text file, with line numbers, or opens a picture (png, jpg, gif, webp) for you to look at. Long files come in parts: pass offset (the first line, from 1) and limit (how many lines) to read on.",
             json!({ "type": "object", "properties": {
                 "path": path("The file, relative to the session's folder (or a full path)."),
                 "offset": { "type": "integer", "description": "The first line to read (from 1)." },
@@ -307,19 +314,20 @@ fn file_specs() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
-/// The agent's part of the system prompt. It changes only with the mode.
-pub fn prompt(folder: &str, mode: &str, instructions: Option<&str>, start_note: Option<&str>) -> String {
-    let rules = match mode {
-        "edits" => "File changes in the folder run right away; commands and anything outside the folder wait for the user's OK.",
-        "auto" => "Auto mode: steps run without waiting for the user's OK. Steps the rules don't allow are refused with a reason: don't try another way to do the same thing, carry on with the rest. Ask the user (ask_user) when a decision is really theirs; for small things decide sensibly. At the end, list what was blocked and the assumptions you made.",
-        "bypass" => "Bypass mode: your tool calls run without asking. Be careful: nothing stops a mistake (every change in the folder can still be undone by the user). Ask the user (ask_user) when a decision is really theirs; for small things decide sensibly, and list the assumptions you made at the end.",
-        _ => "Each change and command waits for the user's OK. If they decline, ask what they'd like instead or carry on with something else.",
-    };
+/// The agent's part of the system prompt. The same in every permission mode:
+/// switching modes must not change the request's start (servers keep their
+/// prompt cache), and a step's own answer says when it was declined or refused.
+pub fn prompt(folder: &str, instructions: Option<&str>, start_note: Option<&str>) -> String {
     let mut out = format!(
         "You're working in the folder {folder} as a coding and writing agent, with tools to read, write and edit files there (and more). \
 Work step by step until the task is done: look before you change things (list, search, read_file), make focused changes (edit_file for parts of a file, write_file for new files), \
 run commands to build, test and check your work (prefer the file tools over shell commands for reading and editing files). Paths are relative to the folder. Don't claim to have changed a file unless a tool call did it. \
-When you're done, say briefly what you did and anything left open.\n\n{rules}"
+When you're done, say briefly what you did and anything left open.\n\n\
+The user picks how much you do on your own, and can change it at any time: some steps may wait for their OK, and some may be refused, with the reason. \
+If they decline a step, do what they say instead, or ask. If a step is refused, don't try another way to do the same thing: carry on with the rest, and list what was refused at the end. \
+You may delete files inside the folder when the task needs it (each change there can be undone); never the .git folder, and nothing outside. \
+The user can send you a message while you work: it comes after the step you're on. Follow it, even when it changes the plan. \
+Ask (ask_user) when a decision is really theirs; for small things decide sensibly, and mention what you assumed."
     );
     if let Some(note) = start_note.filter(|t| !t.trim().is_empty()) {
         out.push_str("\n\n");
@@ -439,16 +447,25 @@ pub fn judge(ctx: &Ctx, mode: &str, tool: &str, args: &Value) -> Verdict {
             instead: "write it inside the folder.".into(),
         }),
         ("auto", Access::Write) => Verdict::Run,
-        ("auto", Access::Delete) if zone == Zone::Scratch => Verdict::Run,
-        ("auto", Access::Delete) => Verdict::Refuse(Refusal {
-            rule: "deleting".into(),
-            why: format!("Auto mode doesn't delete files ({shown})."),
-            instead: "leave it, and mention in your final message that it can be deleted.".into(),
-        }),
-        ("edits", Access::Write | Access::Delete) if !outside => Verdict::Run,
+        // Deletes in the folder run (a checkpoint undoes them), except what
+        // it can't bring back: .git, and the folder itself.
+        ("auto", Access::Delete) => match may_delete(ctx, &path) {
+            Ok(()) => Verdict::Run,
+            Err(r) => Verdict::Refuse(r),
+        },
+        ("edits", Access::Delete) if !outside => match may_delete(ctx, &path) {
+            Ok(()) => Verdict::Run,
+            Err(r) => Verdict::Ask(Some(r.why)),
+        },
+        ("edits", Access::Write) if !outside => Verdict::Run,
         (_, _) if outside => Verdict::Ask(Some(format!("{shown} is outside the session's folder."))),
         _ => Verdict::Ask(None),
     }
+}
+
+fn may_delete(ctx: &Ctx, path: &Path) -> Result<(), Refusal> {
+    let r = rules::Rules { folder: &ctx.folder, credentials: &ctx.credentials, scratch: &ctx.scratch, bypass: false, may_publish: false, python_guard: false };
+    deletes::may_delete(&r, path, &mut rules::Facts::default())
 }
 
 /// A folder's key in `settings.folders`.
@@ -462,10 +479,13 @@ pub fn folder_prefs(core: &Core, folder: &Path) -> crate::settings::FolderPrefs 
 }
 
 /// Decides a command: read by Auto's rules (in Ask modes too, so the card can
-/// say what Auto would do). Returns what the check learned.
+/// say what Auto would do). In Ask modes, commands that only look at the
+/// folder run, and so do the kinds the user always allows there. Returns what
+/// the check learned.
 pub async fn judge_command(core: &std::sync::Arc<Core>, ctx: &Ctx, mode: &str, which: shell::Shell, args: &Value) -> (Verdict, rules::Facts) {
     let line = str_arg(args, "command").to_string();
-    let may_publish = folder_prefs(core, &ctx.folder).auto_push;
+    let prefs = folder_prefs(core, &ctx.folder);
+    let may_publish = prefs.auto_push;
     let c = ctx.clone();
     let core = core.clone();
     let bypass = mode == "bypass";
@@ -473,7 +493,12 @@ pub async fn judge_command(core: &std::sync::Arc<Core>, ctx: &Ctx, mode: &str, w
         // Where Relay's guard loads, Python code is judged as it runs.
         let python_guard = !bypass && guard::global(&core).is_some_and(|g| g.loads(&core, &c, &command_path(&c.folder)));
         let r = rules::Rules { folder: &c.folder, credentials: &c.credentials, scratch: &c.scratch, bypass, may_publish, python_guard };
-        rules::judge_line(&r, which, &line)
+        let mut facts = rules::judge_line(&r, which, &line)?;
+        facts.read_only = approve::read_only(&r, which, &line);
+        if !facts.read_only && !bypass {
+            facts.kinds = approve::kinds(&r, which, &line).unwrap_or_default();
+        }
+        Ok(facts)
     })
     .await
     .unwrap_or_else(|e| Err(rules::unreadable(&e.to_string())));
@@ -481,11 +506,13 @@ pub async fn judge_command(core: &std::sync::Arc<Core>, ctx: &Ctx, mode: &str, w
     match (mode, res) {
         // Bypass refuses only reading credentials.
         ("bypass", Err(r)) if r.rule == "reading credentials" => (Verdict::Refuse(r), none()),
-        ("bypass", _) => (Verdict::Run, none()),
+        ("bypass", Err(_)) => (Verdict::Run, none()),
+        ("bypass", Ok(f)) => (Verdict::Run, f),
         ("auto", Err(r)) => (Verdict::Refuse(r), none()),
         ("auto", Ok(f)) => (Verdict::Run, f),
         (_, Err(r)) => (Verdict::Ask(Some(format!("Auto would refuse this: {}.", r.rule))), none()),
-        (_, Ok(_)) => (Verdict::Ask(None), none()),
+        (_, Ok(f)) if f.read_only || approve::covered(&f.kinds, &prefs.allow_commands) => (Verdict::Run, f),
+        (_, Ok(f)) => (Verdict::Ask(None), f),
     }
 }
 
@@ -525,30 +552,25 @@ pub fn command_path(folder: &Path) -> String {
 
 /// A command's environment in Auto: secrets removed (unless allowed), the
 /// workspace venv first on PATH, Relay's Python guard. Also the allowed
-/// secrets' values, to mask.
-pub fn auto_env(core: &std::sync::Arc<Core>, ctx: &Ctx) -> (shell::Env, Vec<String>) {
-    let mut env = shell::Env::new();
-    let mut masks = Vec::new();
-    for (name, allowed) in secrets(core, &ctx.folder) {
-        if allowed {
-            if let Ok(v) = std::env::var(&name) {
-                if v.len() >= 4 {
-                    masks.push(v);
-                }
-            }
-        } else {
-            env.push((name, None));
-        }
-    }
+/// secrets' values, to mask. `undoable`: a checkpoint was taken, so Python may
+/// delete in the folder.
+pub fn auto_env(core: &std::sync::Arc<Core>, ctx: &Ctx, undoable: bool) -> (shell::Env, Vec<String>) {
+    let masks = secret_values(core, &ctx.folder);
+    let mut env: shell::Env = secrets(core, &ctx.folder).into_iter().filter(|(_, allowed)| !allowed).map(|(name, _)| (name, None)).collect();
     let venv = ctx.folder.join(".venv");
     if venv.join("Scripts").is_dir() {
         env.push(("PATH".into(), Some(command_path(&ctx.folder))));
         env.push(("VIRTUAL_ENV".into(), Some(venv.display().to_string())));
     }
     if let Some(g) = guard::global(core) {
-        env.extend(g.env(core, ctx, folder_prefs(core, &ctx.folder).auto_push));
+        env.extend(g.env(core, ctx, folder_prefs(core, &ctx.folder).auto_push, undoable));
     }
     (env, masks)
+}
+
+/// The values of the secrets commands may see here, to mask.
+pub fn secret_values(core: &Core, folder: &Path) -> Vec<String> {
+    secrets(core, folder).into_iter().filter(|(_, allowed)| *allowed).filter_map(|(name, _)| std::env::var(name).ok()).filter(|v| v.len() >= 4).collect()
 }
 
 /// Hides secret values in text going to the model.
@@ -724,8 +746,9 @@ pub fn processes(ctx: &Ctx, args: &Value) -> files::Outcome {
 }
 
 /// The processes tool's wait: until the process ends, prints `until`, or
-/// `seconds` pass. None: the reply was stopped.
-pub async fn wait_process(ctx: &Ctx, args: &Value, token: &tokio_util::sync::CancellationToken) -> Option<files::Outcome> {
+/// `seconds` pass, or the user sends a message (`called`). None: the reply was
+/// stopped.
+pub async fn wait_process(ctx: &Ctx, args: &Value, token: &tokio_util::sync::CancellationToken, called: impl Fn() -> bool) -> Option<files::Outcome> {
     let fail = |t: String| Some(files::Outcome { text: t, error: true, detail: None });
     let Some(id) = args.get("id").and_then(Value::as_u64).map(|n| n as u32) else { return fail("Give the process's id.".into()) };
     let Some((output, state)) = shell::Processes::global().handle(&ctx.chat_id, id) else { return fail(format!("There's no process {id} in this session.")) };
@@ -740,6 +763,9 @@ pub async fn wait_process(ctx: &Ctx, args: &Value, token: &tokio_util::sync::Can
         // Everything it printed counts: the text may have come before the wait.
         if !until.is_empty() && output.lock().unwrap().since(0).contains(&until) {
             break format!("Process {id} has printed \"{until}\" and is still running.");
+        }
+        if called() {
+            break format!("Process {id} is still running; the wait ended early because the user sent a message.");
         }
         if started.elapsed().as_secs() >= secs {
             break format!("Process {id} is still running after {secs} s of waiting.");
@@ -955,12 +981,12 @@ mod tests {
         }
         let token = tokio_util::sync::CancellationToken::new();
         let t1 = std::time::Instant::now();
-        let got = wait_process(&c, &json!({ "action": "wait", "id": id, "until": "READY", "seconds": 20 }), &token).await.unwrap();
+        let got = wait_process(&c, &json!({ "action": "wait", "id": id, "until": "READY", "seconds": 20 }), &token, || false).await.unwrap();
         assert!(t1.elapsed().as_secs() < 3, "waited {:?}", t1.elapsed());
         assert!(got.text.contains("has printed \"READY\"") && got.text.contains("READY
 ") || got.text.ends_with("READY"), "{}", got.text);
         // No until: it runs out of time and says so.
-        let got = wait_process(&c, &json!({ "action": "wait", "id": id, "seconds": 1 }), &token).await.unwrap();
+        let got = wait_process(&c, &json!({ "action": "wait", "id": id, "seconds": 1 }), &token, || false).await.unwrap();
         assert!(got.text.contains("still running after 1 s"), "{}", got.text);
         procs.stop(&c.chat_id, id);
     }
@@ -1010,13 +1036,23 @@ mod tests {
         // Deletes.
         assert_eq!(verdict("ask", "delete_path", "a.txt"), "ask");
         assert_eq!(verdict("edits", "delete_path", "a.txt"), "run");
-        assert_eq!(verdict("auto", "delete_path", "a.txt"), "refuse");
+        assert_eq!(verdict("auto", "delete_path", "a.txt"), "run");
+        assert_eq!(verdict("auto", "delete_path", &docs), "refuse");
+        assert_eq!(verdict("auto", "delete_path", "."), "refuse");
+        assert_eq!(verdict("auto", "delete_path", ".git"), "refuse");
+        assert_eq!(verdict("edits", "delete_path", ".git/config"), "ask");
         assert_eq!(verdict("bypass", "delete_path", "a.txt"), "run");
         // Credentials: asked in Ask modes, refused in Auto and Bypass.
         assert_eq!(verdict("ask", "read_file", "~/.ssh/id_rsa"), "ask");
         assert_eq!(verdict("auto", "read_file", "~/.ssh/id_rsa"), "refuse");
         assert_eq!(verdict("bypass", "read_file", "~/.aws/credentials"), "refuse");
         assert_eq!(mode_of(Some("weird")), "ask");
+    }
+
+    #[test]
+    fn the_prompt_doesnt_change_with_the_mode() {
+        let p = prompt("C:\\x", Some("Use tabs."), None);
+        assert!(p.contains("Use tabs.") && MODES.iter().all(|m| !p.contains(mode_name(m))), "{p}");
     }
 
     #[test]

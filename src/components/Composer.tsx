@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { AnimatePresence, motion } from "framer-motion";
-import { BookMarked, ChevronDown, CircleAlert, FilePen, FolderClosed, FolderOpen, Globe, Hand, Mic, Paperclip, Plug, Plus, RefreshCw, ShieldCheck, ShieldOff, SlidersHorizontal, Square, X, type LucideIcon } from "lucide-react";
+import { BookMarked, ChevronDown, CircleAlert, CornerDownRight, FilePen, FolderClosed, FolderOpen, Globe, Hand, Mic, Paperclip, Plug, Plus, RefreshCw, ShieldCheck, ShieldOff, SlidersHorizontal, Square, X, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, errorText, type AgentMode } from "../lib/api";
 import { folderName, useFolderInfo } from "../lib/folder";
@@ -38,6 +38,10 @@ export function Composer({ chatId, streaming }: { chatId: string | null; streami
     };
   }, [key]);
 
+  // Relay put a message back (the agent finished before reading it).
+  const draftTick = useStore((s) => s.draftTick);
+  useEffect(() => setText(drafts.get(key) ?? ""), [draftTick]);
+
   useEffect(() => {
     ref.current?.focus();
   }, [focusTick, key]);
@@ -61,7 +65,7 @@ export function Composer({ chatId, streaming }: { chatId: string | null; streami
   };
 
   const preparing = files.some((f) => !f.ready);
-  const canSend = (!!text.trim() || files.length > 0) && !preparing && !recording && !!model && !streaming && !sending;
+  const canSend = (!!text.trim() || files.length > 0) && !preparing && !recording && !!model && (!streaming || agent) && !sending;
 
   const submit = async () => {
     if (!canSend) return;
@@ -74,15 +78,21 @@ export function Composer({ chatId, streaming }: { chatId: string | null; streami
     }
   };
 
+  // An agent at work takes messages: it reads them after the step it's on.
+  const steering = agent && streaming;
+  const asked = useStore((s) => !!chatId && !!s.waiting[chatId]);
+  const hint = !model ? "Add a model in Settings to start" : files.length ? "Add a message, or just send" : steering ? (asked ? "Or say what to do instead" : "Tell it something while it works") : agent ? "What should we work on?" : "Message";
+
   return (
     <div className="composer">
+      {agent && chatId && <Queued chatId={chatId} />}
       {files.length > 0 && <AttachmentTray files={files} />}
       <AnimatePresence initial={false}>{recording && <RecordingStrip key="rec" onDone={() => setRecording(false)} />}</AnimatePresence>
       <textarea
         ref={ref}
         rows={1}
         value={text}
-        placeholder={model ? (files.length ? "Add a message, or just send" : agent ? "What should we work on?" : "Message") : "Add a model in Settings to start"}
+        placeholder={hint}
         spellCheck
         onChange={(e) => update(e.target.value)}
         onPaste={(e) => {
@@ -114,7 +124,7 @@ export function Composer({ chatId, streaming }: { chatId: string | null; streami
         <ModelEffortPicker value={model} />
         <ContextMeter />
         {!!navigator.mediaDevices && <MicButton recording={recording} onStart={() => setRecording(true)} />}
-        {streaming ? (
+        {streaming && (
           <motion.button
             key="stop"
             className="send-btn stop"
@@ -128,7 +138,8 @@ export function Composer({ chatId, streaming }: { chatId: string | null; streami
           >
             <SendGlyph kind="stop" />
           </motion.button>
-        ) : (
+        )}
+        {(!streaming || (steering && canSend)) && (
           <motion.button
             key="send"
             className="send-btn"
@@ -145,6 +156,26 @@ export function Composer({ chatId, streaming }: { chatId: string | null; streami
           </motion.button>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Messages sent while the agent works, until it reads them. */
+function Queued({ chatId }: { chatId: string }) {
+  const list = useStore((s) => s.queued[chatId]);
+  if (!list?.length) return null;
+  return (
+    <div className="queued">
+      {list.map((q) => (
+        <div key={q.id} className="queued-row">
+          <CornerDownRight size={14} />
+          <span className="queued-text">{q.text.trim() || q.files.map((f) => f.name).join(", ")}</span>
+          <span className="queued-when">After this step</span>
+          <button className="queued-back" aria-label="Take it back" title="Take it back" onClick={() => void useStore.getState().unsteer(q.id)}>
+            <X size={14} />
+          </button>
+        </div>
+      ))}
     </div>
   );
 }
@@ -471,7 +502,11 @@ function NoToolsNote() {
   return (
     <div className="composer-note">
       <CircleAlert size={13} />
-      <span>{shortModel(model!.model)} can't call tools, so it can't read or change files here. Pick another model.</span>
+      <span>
+        {c.user.tools === false
+          ? `You set ${shortModel(model!.model)} as unable to call tools, so it can't read or change files here.`
+          : `${shortModel(model!.model)} didn't call a tool when Relay tested it, so it may not be able to work here.`}
+      </span>
     </div>
   );
 }

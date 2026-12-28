@@ -70,7 +70,7 @@ export interface Settings {
   /** Agent sessions get a cmd.exe tool too. */
   agentCmd: boolean;
   /** Folders' own Auto settings, by the folder's full path in lowercase. */
-  folders: Record<string, { autoPush: boolean; allowSecrets: string[] }>;
+  folders: Record<string, { autoPush: boolean; allowSecrets: string[]; allowCommands?: string[] }>;
 }
 
 /** A chat, or an Agent session (a chat that works in a folder). */
@@ -132,6 +132,8 @@ export interface BlockedStep {
 /** A folder's Auto settings, and the secret environment variables Relay has. */
 export interface FolderSettings {
   autoPush: boolean;
+  /** Commands that run without asking in Ask every time and Accept edits. */
+  commands: string[];
   secrets: { name: string; allowed: boolean }[];
 }
 /** The server's own tools, run inside its reply (Anthropic's web search). */
@@ -306,7 +308,8 @@ export interface MessageStats {
 
 export type MessageStatus = "done" | "streaming" | "stopped" | "error";
 
-export type ToolStatus = "approval" | "question" | "running" | "done" | "error" | "denied" | "blocked";
+/** "writing": the model is still writing the call; "queued": written, waiting its turn. */
+export type ToolStatus = "writing" | "queued" | "approval" | "question" | "running" | "done" | "error" | "denied" | "blocked";
 
 /** A question the model asks (agent__ask_user). */
 export interface Question {
@@ -344,6 +347,14 @@ export interface ToolDetail {
   files?: number;
   /** The checkpoint taken before this step ("Restore to before this"). */
   checkpoint?: number;
+  /** While the model writes the call: how long it is so far, and its last lines. */
+  writing?: { lines: number; tail: string };
+  /** What "Always allow" would let through in this folder ("npm test"). */
+  always?: string[];
+  /** Not run: the user sent a message first. */
+  skipped?: boolean;
+  /** A picture `read_file` opened. */
+  image?: Attachment;
   /** Why no checkpoint could be taken. */
   unprotected?: string;
   /** Commands: the shell, the output's end (live while it runs), how it ended. */
@@ -388,6 +399,19 @@ export interface Restored {
   undo: number;
 }
 
+/** Files a restore would put back, and files made since that it would remove. */
+export interface RestorePreview {
+  back: string[];
+  removed: string[];
+}
+
+/** A message sent while the agent works, before the model has read it. */
+export interface Steer {
+  id: string;
+  text: string;
+  files: Attachment[];
+}
+
 /** What a session changed in its folder. */
 export interface Changes {
   files: { path: string; kind: "created" | "changed" | "deleted"; versions: number }[];
@@ -407,7 +431,9 @@ export interface FileVersion {
 export type Part =
   | { type: "reasoning"; text: string; ms?: number }
   | { type: "text"; text: string }
-  | { type: "tool"; id: string; serverId: string; server: string; tool: string; arguments: string; status: ToolStatus; result?: string; ms?: number; detail?: ToolDetail };
+  | { type: "tool"; id: string; serverId: string; server: string; tool: string; arguments: string; status: ToolStatus; result?: string; ms?: number; detail?: ToolDetail }
+  /** A message sent while the agent worked, where the model read it. */
+  | { type: "user"; id: string; text: string; at: number; files?: Attachment[] };
 
 export interface Message {
   id: string;
@@ -482,7 +508,9 @@ export type Op =
   | { op: "append"; kind: "text" | "reasoning"; text: string }
   | { op: "tool"; part: Part }
   | { op: "thought"; index: number; ms: number }
-  | { op: "trim"; kind: "text" | "reasoning"; chars: number };
+  | { op: "trim"; kind: "text" | "reasoning"; chars: number }
+  | { op: "user"; part: Part }
+  | { op: "drop"; id: string };
 
 export interface StreamDelta {
   chatId: string;
@@ -622,11 +650,17 @@ export const api = {
   runBlocked: (chatId: string, at: number) => invoke<BlockedStep>("agent_run_blocked", { chatId, at }),
   clearBlocked: (chatId: string) => invoke<void>("agent_clear_blocked", { chatId }),
   folderSettings: (folder: string) => invoke<FolderSettings>("agent_folder_settings", { folder }),
-  setFolderSettings: (folder: string, change: { autoPush?: boolean; secret?: string; allow?: boolean }) => invoke<FolderSettings>("agent_set_folder_settings", { folder, ...change }),
+  setFolderSettings: (folder: string, change: { autoPush?: boolean; secret?: string; allow?: boolean; forget?: string }) => invoke<FolderSettings>("agent_set_folder_settings", { folder, ...change }),
   /** Answers to the model's questions (null: closed without answering). */
   answerTool: (messageId: string, callId: string, answers: Answer[] | null) => invoke<void>("tool_answer", { messageId, callId, answers }),
   stopProcess: (chatId: string, id: number) => invoke<boolean>("agent_process_stop", { chatId, id }),
   restore: (chatId: string, checkpoint: number) => invoke<Restored>("agent_restore", { chatId, checkpoint }),
+  /** What restoring a checkpoint would change now. */
+  restorePreview: (chatId: string, checkpoint: number) => invoke<RestorePreview>("agent_restore_preview", { chatId, checkpoint }),
+  /** A message for the agent at work: read after its current step. Null: it isn't working any more. */
+  steer: (chatId: string, text: string, attachments: string[]) => invoke<string | null>("chat_steer", { chatId, text, attachments }),
+  /** Takes it back (false: the model already has it). */
+  unsteer: (chatId: string, id: string) => invoke<boolean>("chat_unsteer", { chatId, id }),
   sessionChanges: (chatId: string) => invoke<Changes>("agent_changes", { chatId }),
   fileVersions: (chatId: string, path: string) => invoke<FileVersion[]>("agent_file_versions", { chatId, path }),
   versionDiff: (chatId: string, path: string, hash: string) => invoke<Diff>("agent_version_diff", { chatId, path, hash }),
@@ -675,6 +709,11 @@ export function applyOps(parts: Part[], ops: Op[]): Part[] {
       const i = next.findIndex((x) => x.type === "tool" && x.id === p.id);
       if (i >= 0) next[i] = p;
       else next.push(p);
+    } else if (op.op === "user") {
+      next.push(op.part);
+    } else if (op.op === "drop") {
+      const i = next.findIndex((x) => x.type === "tool" && x.id === op.id);
+      if (i >= 0) next.splice(i, 1);
     } else if (op.op === "trim") {
       // A loop's repeats go: the last characters of the last part of that kind.
       for (let i = next.length - 1; i >= 0; i--) {

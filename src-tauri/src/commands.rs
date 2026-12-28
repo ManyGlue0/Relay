@@ -972,6 +972,49 @@ pub async fn agent_restore(core: CoreState<'_>, chat_id: String, checkpoint: i64
     .await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePreview {
+    /// Files that would go back to how they were.
+    back: Vec<String>,
+    /// Files made since, which would be removed.
+    removed: Vec<String>,
+}
+
+/// What restoring a checkpoint would change now (Retry asks about it).
+#[tauri::command]
+pub async fn agent_restore_preview(core: CoreState<'_>, chat_id: String, checkpoint: i64) -> Result<RestorePreview, String> {
+    blocking(core.inner(), move |core| {
+        let folder = session_folder(core, &chat_id)?;
+        let (back, removed) = agent::checkpoints::preview(&agent::checkpoints::Store::of(core), &folder, checkpoint)?;
+        Ok(RestorePreview { back, removed })
+    })
+    .await
+}
+
+/// A message for the reply that's running: the model gets it after the current
+/// step. Returns its id, or None when nothing is running any more (send it).
+#[tauri::command]
+pub fn chat_steer(core: CoreState, chat_id: String, text: String, attachments: Option<Vec<String>>) -> Result<Option<String>, String> {
+    if core.db.chat_summary(&chat_id)?.is_none_or(|c| c.kind != "agent") {
+        return Err("Only an Agent session takes messages while it works".into());
+    }
+    let root = files_root(&core);
+    let files = attachments.unwrap_or_default().iter().map(|id| attachments::load(&root, id)).collect::<Result<Vec<_>, _>>()?;
+    if text.trim().is_empty() && files.is_empty() {
+        return Err("The message can't be empty".into());
+    }
+    let id = db::new_id();
+    let steer = chat::Steer { id: id.clone(), text, at: db::now_ms(), files };
+    Ok(core.streams.steer(&chat_id, steer).then_some(id))
+}
+
+/// Takes such a message back. False: the model already has it.
+#[tauri::command]
+pub fn chat_unsteer(core: CoreState, chat_id: String, id: String) -> bool {
+    core.streams.unsteer(&chat_id, &id)
+}
+
 /// The user's answers to the model's questions (agent__ask_user): a JSON
 /// list, one entry per question (`{picked: [labels], other: text}`), or null
 /// when they closed the questions.
@@ -1066,6 +1109,8 @@ pub fn agent_clear_blocked(app: AppHandle, core: CoreState, chat_id: String) -> 
 #[serde(rename_all = "camelCase")]
 pub struct FolderSettings {
     pub auto_push: bool,
+    /// Commands that run without asking in Ask modes.
+    commands: Vec<String>,
     /// The secret environment variables Relay has: hidden in Auto unless allowed.
     pub secrets: Vec<SecretView>,
 }
@@ -1082,13 +1127,14 @@ pub fn agent_folder_settings(core: CoreState, folder: String) -> FolderSettings 
     let path = std::path::Path::new(&folder);
     FolderSettings {
         auto_push: agent::folder_prefs(&core, path).auto_push,
+        commands: agent::folder_prefs(&core, path).allow_commands,
         secrets: agent::secrets(&core, path).into_iter().map(|(name, allowed)| SecretView { name, allowed }).collect(),
     }
 }
 
 /// Changes a folder's Auto settings: "Auto may push and publish", and a secret allowed or hidden.
 #[tauri::command]
-pub fn agent_set_folder_settings(core: CoreState, folder: String, auto_push: Option<bool>, secret: Option<String>, allow: Option<bool>) -> FolderSettings {
+pub fn agent_set_folder_settings(core: CoreState, folder: String, auto_push: Option<bool>, secret: Option<String>, allow: Option<bool>, forget: Option<String>) -> FolderSettings {
     let key = agent::folder_key(std::path::Path::new(&folder));
     core.prefs.update(|s| {
         let f = s.folders.entry(key.clone()).or_default();
@@ -1100,6 +1146,9 @@ pub fn agent_set_folder_settings(core: CoreState, folder: String, auto_push: Opt
             if allow {
                 f.allow_secrets.push(name);
             }
+        }
+        if let Some(c) = forget {
+            f.allow_commands.retain(|a| *a != c);
         }
         // Back to the defaults: nothing to keep.
         if *f == crate::settings::FolderPrefs::default() {

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Circle,
   CircleAlert,
   CircleCheck,
   CircleSlash,
@@ -28,6 +29,7 @@ import { openEdits, shortModel, useActiveModel, useStore } from "../lib/store";
 import { revealed } from "../lib/reveal";
 import { duration, fullTime, seconds, sentAgo, useNow } from "../lib/time";
 import { AgentToolCard } from "./AgentCards";
+import { segments, StepGroup, useQuiet } from "./Steps";
 import { MessageFiles } from "./Attachments";
 import { wantsSend } from "./Composer";
 import { Markdown } from "./Markdown";
@@ -128,28 +130,34 @@ function AssistantMessage({ message, busy }: { message: Message; busy: boolean }
   const liveText = (text: string) => (reveal === "token" ? text : revealed(text, reveal));
   const lastPart = parts[parts.length - 1];
   const hiddenAll = streaming && reveal !== "token" && lastPart?.type === "text" && lastPart.text.trim() !== "" && !liveText(lastPart.text).trim();
-  const waiting = streaming && (parts.length === 0 || hiddenAll);
+  const quiet = useQuiet(message, streaming);
+  const waiting = streaming && (parts.length === 0 || hiddenAll || quiet);
+  const agent = useStore((s) => s.current?.kind === "agent");
   const showStats = useStore((s) => s.settings?.showStats ?? true);
   // Continue: only the last reply on screen, and only one that didn't finish
   // but has something to go on from.
   const last = useStore((s) => s.current?.leafId === message.id);
   const unfinished = message.status === "stopped" || message.status === "error" || message.stats?.finishReason === "length";
   const canContinue = last && unfinished && (parts.length > 0 || !!message.content);
+  const draw = (p: Part, i: number) => {
+    const last = i === parts.length - 1;
+    if (p.type === "reasoning") {
+      const live = streaming && last && !!message.thinking;
+      return <Reasoning key={i} text={live ? liveText(p.text) : p.text} live={live} ms={p.ms ?? null} />;
+    }
+    if (p.type === "text") {
+      if (!(streaming && last)) return <Markdown key={i} text={p.text} streaming={false} />;
+      const shown = liveText(p.text);
+      return shown.trim() ? <Markdown key={i} text={shown} streaming /> : null;
+    }
+    if (p.type === "user") return <SentMeanwhile key={p.id} part={p} />;
+    return <ToolCard key={p.id} part={p} messageId={message.id} />;
+  };
   return (
     <div className={`msg msg-assistant ${streaming ? "streaming" : ""}`}>
-      {parts.map((p, i) => {
-        const last = i === parts.length - 1;
-        if (p.type === "reasoning") {
-          const live = streaming && last && !!message.thinking;
-          return <Reasoning key={i} text={live ? liveText(p.text) : p.text} live={live} ms={p.ms ?? null} />;
-        }
-        if (p.type === "text") {
-          if (!(streaming && last)) return <Markdown key={i} text={p.text} streaming={false} />;
-          const shown = liveText(p.text);
-          return shown.trim() ? <Markdown key={i} text={shown} streaming /> : null;
-        }
-        return <ToolCard key={p.id} part={p} messageId={message.id} />;
-      })}
+      {agent
+        ? segments(parts, streaming).map((s) => ("one" in s ? draw(s.one.part, s.one.index) : <StepGroup key={`steps-${s.steps[0].index}`} items={s.steps} render={(x) => draw(x.part, x.index)} />))
+        : parts.map(draw)}
       {waiting && <Waiting />}
       {message.status === "error" && (
         <div className="msg-error">
@@ -179,6 +187,16 @@ function AssistantMessage({ message, busy }: { message: Message; busy: boolean }
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** A message sent while the agent worked, where the model read it. */
+function SentMeanwhile({ part }: { part: Extract<Part, { type: "user" }> }) {
+  return (
+    <div className="msg-user sent-meanwhile" title={fullTime(part.at)}>
+      {!!part.files?.length && <MessageFiles files={part.files} />}
+      {part.text.trim() && <div className="bubble">{part.text}</div>}
     </div>
   );
 }
@@ -314,6 +332,8 @@ function prettyJson(text: string): string {
 }
 
 const TOOL_STATUS: Record<string, { label: string; icon: React.ReactNode }> = {
+  writing: { label: "Preparing", icon: <Loader size={14} className="spin" /> },
+  queued: { label: "Up next", icon: <Circle size={14} /> },
   approval: { label: "Waiting for you", icon: <ShieldQuestion size={14} /> },
   running: { label: "Running", icon: <Loader size={14} className="spin" /> },
   done: { label: "Done", icon: <CircleCheck size={14} /> },

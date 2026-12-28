@@ -1,4 +1,4 @@
-import { KeyRound, ShieldCheck, Upload, X } from "lucide-react";
+import { KeyRound, ShieldCheck, SquareTerminal, Upload, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errorText, type FolderSettings } from "../lib/api";
 import { folderName } from "../lib/folder";
@@ -34,7 +34,7 @@ export function AutoAccessSheet({ folder, open, onClose }: { folder: string; ope
     if (!open) return;
     void api.folderSettings(folder).then(setSettings).catch((e) => useStore.getState().toast(errorText(e)));
   }, [open, folder]);
-  const change = (c: { autoPush?: boolean; secret?: string; allow?: boolean }) =>
+  const change = (c: { autoPush?: boolean; secret?: string; allow?: boolean; forget?: string }) =>
     void api
       .setFolderSettings(folder, c)
       .then(setSettings)
@@ -43,14 +43,36 @@ export function AutoAccessSheet({ folder, open, onClose }: { folder: string; ope
     <Modal open={open} onClose={onClose} width={460}>
       <div className="sheet access-sheet">
         <div className="sheet-head">
-          <h3>What Auto may do in {folderName(folder)}</h3>
+          <h3>Permissions in {folderName(folder)}</h3>
           <button className="icon-btn" aria-label="Close" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
-        <p className="sheet-text">Auto runs steps without asking and refuses the risky ones. These are the exceptions you allow, for this folder only.</p>
+        <p className="sheet-text">What you allow in this folder only, beyond what each mode does by itself.</p>
         {settings && (
           <>
+            {settings.commands.length > 0 && (
+              <>
+                <div className="access-title">Commands that don't ask</div>
+                <p className="access-intro">You chose Always allow for these. They run in every mode, with any options.</p>
+                <div className="access-group">
+                  {settings.commands.map((c) => (
+                    <div key={c} className="access-row">
+                      <span className="access-icon">
+                        <SquareTerminal size={15} />
+                      </span>
+                      <span className="access-text">
+                        <span className="access-label mono">{c}</span>
+                      </span>
+                      <IconButton size="small" label={`Ask before ${c} again`} onClick={() => change({ forget: c })}>
+                        <X size={14} />
+                      </IconButton>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            <div className="access-title">In Auto</div>
             <div className="access-group">
               <div className="access-row">
                 <span className="access-icon">

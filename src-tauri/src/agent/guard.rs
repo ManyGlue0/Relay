@@ -50,6 +50,7 @@ struct Session {
     credentials: Vec<PathBuf>,
     scratch: Vec<PathBuf>,
     may_publish: bool,
+    undoable: bool,
 }
 
 pub struct Guard {
@@ -84,6 +85,15 @@ pub fn global(core: &Arc<Core>) -> Option<&'static Guard> {
         .as_ref()
 }
 
+/// A delete in the folder with no checkpoint to undo it.
+pub fn no_undo() -> super::Refusal {
+    super::rules::refuse(
+        "delete without undo",
+        "Relay couldn't record the folder first, so this delete couldn't be undone.",
+        "leave the files, and mention in your final message what could be deleted.",
+    )
+}
+
 fn serve(conn: TcpStream) {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
     let mut line = Vec::new();
@@ -112,6 +122,7 @@ fn judge(request: &str) -> Value {
     let r = Rules { folder: &s.folder, credentials: &s.credentials, scratch: &s.scratch, bypass: false, may_publish: s.may_publish, python_guard: true };
     let cwd = req["cwd"].as_str().map(|c| super::paths::resolve(&s.folder, c)).unwrap_or_else(|| s.folder.clone());
     match rules::judge_line_in(&r, Shell::Cmd, &command, &cwd) {
+        Ok(f) if f.deletes && !s.undoable => json!({ "ok": false, "text": no_undo().text("auto") }),
         Ok(_) => json!({ "ok": true }),
         Err(refusal) => {
             let chat = s.chat_id.clone();
@@ -136,24 +147,27 @@ fn judge(request: &str) -> Value {
 
 impl Guard {
     /// The session's token, with its zones brought up to date.
-    fn register(&self, ctx: &Ctx, may_publish: bool) -> String {
+    fn register(&self, ctx: &Ctx, may_publish: bool, undoable: bool) -> String {
         let token = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).entry(ctx.chat_id.clone()).or_insert_with(|| format!("{}{}", crate::db::new_id(), crate::db::new_id())).clone();
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
             token.clone(),
-            Session { chat_id: ctx.chat_id.clone(), folder: ctx.folder.clone(), credentials: ctx.credentials.clone(), scratch: ctx.scratch.clone(), may_publish },
+            Session { chat_id: ctx.chat_id.clone(), folder: ctx.folder.clone(), credentials: ctx.credentials.clone(), scratch: ctx.scratch.clone(), may_publish, undoable },
         );
         token
     }
 
     /// The variables that load the guard in a command's Pythons.
-    pub fn env(&self, core: &Core, ctx: &Ctx, may_publish: bool) -> super::shell::Env {
-        let token = self.register(ctx, may_publish);
+    pub fn env(&self, core: &Core, ctx: &Ctx, may_publish: bool, undoable: bool) -> super::shell::Env {
+        let token = self.register(ctx, may_publish, undoable);
         let cfg = json!({
             "folder": ctx.folder,
             "credentials": ctx.credentials,
             "scratch": ctx.scratch,
             "port": self.port,
             "token": token,
+            "undoable": undoable,
+            // Python may delete what this command (or a program it started) made in Temp.
+            "since": crate::db::now_ms() as f64 / 1000.0,
         });
         let dir = dir(core);
         let pythonpath = match std::env::var("PYTHONPATH") {
@@ -170,7 +184,7 @@ impl Guard {
         if let Some(known) = self.probed.lock().unwrap_or_else(|e| e.into_inner()).get(&exe) {
             return *known;
         }
-        let env = self.env(core, ctx, false);
+        let env = self.env(core, ctx, false, true);
         let ok = probe(&exe, &env, &ctx.folder);
         self.probed.lock().unwrap_or_else(|e| e.into_inner()).insert(exe, ok);
         ok
@@ -249,6 +263,10 @@ mod tests {
         let (dir, work) = (tmp.join("guard"), tmp.join("work"));
         write_files(&dir).unwrap();
         std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(tmp.join("out.txt"), "x").unwrap();
+        std::fs::create_dir_all(tmp.join("temp")).unwrap();
+        std::fs::write(tmp.join("temp").join("older.txt"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
         // A stand-in for Relay's judge: only "echo" may start.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -261,11 +279,13 @@ mod tests {
             }
         });
         let home = super::super::paths::home().unwrap();
-        let cfg = json!({ "folder": work, "credentials": [home.join(".ssh")], "scratch": [std::env::temp_dir().join("relay-guard-scratch")], "port": port, "token": "t" });
+        let cfg = json!({ "folder": work, "credentials": [home.join(".ssh")], "scratch": [tmp.join("temp")], "since": crate::db::now_ms() as f64 / 1000.0, "port": port, "token": "t", "undoable": true });
         let env: crate::agent::shell::Env = vec![("PYTHONPATH".into(), Some(dir.display().to_string())), ("RELAY_GUARD".into(), Some(cfg.to_string()))];
         assert!(probe(&python, &env, &work), "the guard loads");
+        std::fs::create_dir_all(work.join("repo").join(".git")).unwrap();
+        std::fs::create_dir_all(work.join("old").join("sub")).unwrap();
         let code = r#"
-import os, subprocess
+import os, shutil, subprocess
 def t(f):
     try:
         f(); return "ok"
@@ -273,7 +293,13 @@ def t(f):
         return "blocked"
 open("in.txt", "w").write("x")
 docs = os.path.join(os.path.expanduser("~"), "Documents", "relay-guard-test.txt")
-print(t(lambda: open(docs, "w").write("x")), t(lambda: os.remove("in.txt")), t(lambda: open(os.path.expanduser("~/.ssh/config")).read()),
+open("b.txt", "w").write("x")
+out = os.path.join(os.path.dirname(os.getcwd()), "out.txt")
+print(t(lambda: os.remove(out)), t(lambda: shutil.rmtree("repo")), t(lambda: shutil.rmtree("old")), t(lambda: os.replace("b.txt", "c.txt")), t(lambda: os.remove("c.txt")), t(lambda: os.rename("in.txt", docs)))
+temp = os.path.join(os.path.dirname(os.getcwd()), "temp")
+open(os.path.join(temp, "mine.txt"), "w").write("x")
+print(t(lambda: os.remove(os.path.join(temp, "mine.txt"))), t(lambda: os.remove(os.path.join(temp, "older.txt"))))
+print(t(lambda: open(docs, "w").write("x")), t(lambda: open(os.path.expanduser("~/.ssh/config")).read()),
       t(lambda: subprocess.run("cmd /c echo hi", capture_output=True)), t(lambda: os.system("del in.txt")))
 "#;
         let mut cmd = std::process::Command::new(&python);
@@ -283,8 +309,9 @@ print(t(lambda: open(docs, "w").write("x")), t(lambda: os.remove("in.txt")), t(l
         }
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(text.trim(), "blocked blocked blocked ok blocked", "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(work.join("in.txt").is_file(), "the delete didn't happen");
+        assert_eq!(text.trim().replace('\r', ""), "blocked blocked ok ok ok blocked\nok blocked\nblocked blocked ok blocked", "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(work.join("in.txt").is_file() && work.join("repo").join(".git").is_dir(), "the refused deletes didn't happen");
+        assert!(!work.join("old").exists() && !work.join("c.txt").exists(), "deletes in the folder did");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

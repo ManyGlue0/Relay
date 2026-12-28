@@ -14,7 +14,7 @@ export function Agent() {
   const update = useStore((st) => st.updateSettings);
   const [editing, setEditing] = useState<string | null>(null);
   if (!s) return null;
-  const folders = Object.entries(s.folders ?? {}).filter(([, f]) => f.autoPush || f.allowSecrets.length > 0);
+  const folders = Object.entries(s.folders ?? {}).filter(([, f]) => f.autoPush || f.allowSecrets.length > 0 || !!f.allowCommands?.length);
 
   return (
     <Page title="Agent" intro="Agent sessions work in a folder: they read, write and run commands there, within the permission mode you pick in the composer.">
@@ -33,8 +33,8 @@ export function Agent() {
         </Row>
       </Group>
 
-      <Group title="Folders" hint="What Auto may do there, beyond its rules">
-        {folders.length === 0 && <Row label="No folder has its own settings yet" hint="In an Auto session, the shield in the title bar lets Auto push and publish there, or lets hidden secrets through" />}
+      <Group title="Folders" hint="What you allow there, beyond what each mode does">
+        {folders.length === 0 && <Row label="No folder has its own settings yet" hint="Always allow on a command adds its folder here, and so does the shield in an Auto session's title bar" />}
         {folders.map(([key, f]) => (
           <Row
             key={key}
@@ -44,9 +44,9 @@ export function Agent() {
                 <span title={key}>{folderName(key)}</span>
               </span>
             }
-            hint={[f.autoPush ? "Auto may push and publish" : "", f.allowSecrets.length ? `Secrets let through: ${f.allowSecrets.join(", ")}` : ""].filter(Boolean).join(" · ")}
+            hint={[f.allowCommands?.length ? `Doesn't ask for ${f.allowCommands.join(", ")}` : "", f.autoPush ? "Auto may push and publish" : "", f.allowSecrets.length ? `Secrets let through: ${f.allowSecrets.join(", ")}` : ""].filter(Boolean).join(" · ")}
           >
-            <IconButton size="small" label="Change what Auto may do here" onClick={() => setEditing(key)}>
+            <IconButton size="small" label="Change what's allowed here" onClick={() => setEditing(key)}>
               <Pencil size={14} />
             </IconButton>
             <IconButton
@@ -56,6 +56,7 @@ export function Agent() {
                 void (async () => {
                   await api.setFolderSettings(key, { autoPush: false });
                   for (const name of f.allowSecrets) await api.setFolderSettings(key, { secret: name, allow: false });
+                  for (const forget of f.allowCommands ?? []) await api.setFolderSettings(key, { forget });
                   useStore.setState({ settings: await api.getSettings() });
                 })();
               }}

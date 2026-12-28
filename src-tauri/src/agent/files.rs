@@ -90,7 +90,15 @@ fn cut_line(s: &str) -> String {
     }
 }
 
+/// The call left out its path: say so, rather than work on the folder itself.
+fn no_path(args: &Value) -> Option<Outcome> {
+    str_arg(args, "path").trim().is_empty().then(|| Outcome::fail("The call has no path: give the file's path in \"path\"."))
+}
+
 pub fn read_file(folder: &Path, args: &Value) -> Outcome {
+    if let Some(e) = no_path(args) {
+        return e;
+    }
     let path = paths::resolve(folder, str_arg(args, "path"));
     let text = match read_text(&path) {
         Ok(Some(t)) => t,
@@ -149,7 +157,7 @@ fn current(path: &Path) -> Result<Option<String>, String> {
 
 /// What write_file would change: `(new text, diff)`.
 fn plan_write(path: &Path, args: &Value) -> Result<(String, Value), String> {
-    let content = args.get("content").and_then(Value::as_str).ok_or("Give the file's content")?;
+    let content = args.get("content").and_then(Value::as_str).ok_or("The call has no content: give the file's whole text in \"content\".")?;
     let old = current(path)?;
     let crlf = old.as_deref().is_some_and(uses_crlf);
     let new = with_endings(content, crlf);
@@ -207,8 +215,8 @@ fn write_all(path: &Path, text: &str) -> Result<(), String> {
 
 pub fn write_file(folder: &Path, args: &Value) -> Outcome {
     let path = paths::resolve(folder, str_arg(args, "path"));
-    if str_arg(args, "path").trim().is_empty() {
-        return Outcome::fail("Give the file's path");
+    if let Some(e) = no_path(args) {
+        return e;
     }
     if path.is_dir() {
         return Outcome::fail(format!("{} is a folder", paths::shown(&path, folder)));
@@ -228,6 +236,9 @@ pub fn write_file(folder: &Path, args: &Value) -> Outcome {
 }
 
 pub fn edit_file(folder: &Path, args: &Value) -> Outcome {
+    if let Some(e) = no_path(args) {
+        return e;
+    }
     let path = paths::resolve(folder, str_arg(args, "path"));
     let (new, d, n) = match plan_edit(&path, args) {
         Ok(x) => x,

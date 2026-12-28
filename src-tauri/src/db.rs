@@ -1106,7 +1106,20 @@ impl Db {
             let rows = st.query_map([chat_id], |r| r.get(0))?;
             rows.collect()
         })?;
-        Ok(lists.iter().filter_map(|l| serde_json::from_str::<Vec<Attachment>>(l).ok()).flatten().map(|a| a.id).collect())
+        let mut ids: HashSet<String> = lists.iter().filter_map(|l| serde_json::from_str::<Vec<Attachment>>(l).ok()).flatten().map(|a| a.id).collect();
+        // Those in replies: pictures the agent opened, files on messages sent while it worked.
+        let parts: Vec<String> = self.with(|c| {
+            let mut st = c.prepare("SELECT parts FROM messages WHERE (parts LIKE '%\"image\":{%' OR parts LIKE '%\"files\":[%') AND (?1 IS NULL OR chat_id = ?1)")?;
+            let rows = st.query_map([chat_id], |r| r.get(0))?;
+            rows.collect()
+        })?;
+        for list in parts.iter().filter_map(|p| serde_json::from_str::<Vec<Value>>(p).ok()) {
+            for p in &list {
+                let files = p.get("files").and_then(Value::as_array).into_iter().flatten();
+                ids.extend(files.chain(p.pointer("/detail/image")).filter_map(|a| a.get("id")?.as_str().map(str::to_string)));
+            }
+        }
+        Ok(ids)
     }
 
     pub fn set_leaf(&self, chat_id: &str, leaf: &str) -> Result<(), String> {

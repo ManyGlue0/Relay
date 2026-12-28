@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::rules::{base_name, Cmd, Member, Parsed};
+use super::rules::{base_name, Cmd, Member, Parsed, Up, Val};
 use super::shell::{self, Job};
 
 /// The longest command line read (a script file too).
@@ -35,11 +35,33 @@ $TExpr = [type]"$L.CommandExpressionAst"
 $TParam = [type]"$L.CommandParameterAst"
 $TFile = [type]"$L.FileRedirectionAst"
 $TMember = [type]"$L.InvokeMemberExpressionAst"
+$TPipe = [type]"$L.PipelineAst"
+$TParen = [type]"$L.ParenExpressionAst"
+$TBlock = [type]"$L.ScriptBlockExpressionAst"
+$TAssign = [type]"$L.AssignmentStatementAst"
+$TEach = [type]"$L.ForEachStatementAst"
+$TVar = [type]"$L.VariableExpressionAst"
 function Add-Value($list, $e) {
   if ($e -is $TArray) { foreach ($x in $e.Elements) { Add-Value $list $x }; return }
   if ($e -is $TString -or $e -is $TExpand) { [void]$list.Add([string]$e.Value); return }
   if ($e -is $TConst) { [void]$list.Add([string]$e.Value); return }
+  # (Get-Item x): the command's number goes with it.
+  if ($e -is $TParen) {
+    $n = 'x'
+    if ($null -ne $nodes) { $g = Get-Given $e.Pipeline; if ($g.cmd -ge 0) { $n = $g.cmd } elseif ($g.vals.Count -eq 1 -and $e.Pipeline.PipelineElements[0].Expression -is $TString) { [void]$list.Add($g.vals[0]); return } }
+    [void]$list.Add('(' + [char]0x2026 + $n + ')' + $e.Extent.Text)
+    return
+  }
   [void]$list.Add($e.Extent.Text)
+}
+# What a statement gives: the last command's number, or plain values.
+function Get-Given($node) {
+  if ($node -is $TPipe) { $node = $node.PipelineElements[$node.PipelineElements.Count - 1] }
+  if ($node -is $TCmd) { for ($k = 0; $k -lt $nodes.Count; $k++) { if ([object]::ReferenceEquals($nodes[$k], $node)) { return @{ cmd = $k; vals = @() } } }; return @{ cmd = -1; vals = @() } }
+  if ($node -is $TExpr) { $node = $node.Expression }
+  $vals = New-Object System.Collections.Generic.List[string]
+  Add-Value $vals $node
+  return @{ cmd = -1; vals = @($vals) }
 }
 $reader = [Console]::In
 while ($true) {
@@ -53,7 +75,7 @@ while ($true) {
       $res = @{ error = [string]$errs[0].Message }
     } else {
       $cmds = New-Object System.Collections.ArrayList
-      $nodes = $ast.FindAll({ param($n) ($n -is $TCmd) -or (($n -is $TExpr) -and $n.Redirections.Count -gt 0) }, $true)
+      $nodes = @($ast.FindAll({ param($n) ($n -is $TCmd) -or (($n -is $TExpr) -and $n.Redirections.Count -gt 0) }, $true))
       foreach ($c in $nodes) {
         $writes = New-Object System.Collections.Generic.List[string]
         foreach ($r in $c.Redirections) { if ($r -is $TFile) { Add-Value $writes $r.Location } }
@@ -74,14 +96,34 @@ while ($true) {
             if ($e.Argument) { Add-Value $argv $e.Argument }
           } else { Add-Value $argv $e }
         }
-        [void]$cmds.Add(@{ name = $name; raw = $raw; argv = @($argv); writes = @($writes); dynamic = $dynamic })
+        # What the pipe before it holds, and the command whose block it's in.
+        $up = $null
+        if ($c.Parent -is $TPipe) {
+          $k = $c.Parent.PipelineElements.IndexOf($c)
+          if ($k -gt 0) { $up = Get-Given $c.Parent.PipelineElements[$k - 1] }
+        }
+        $block = -1
+        $p = $c.Parent
+        while ($null -ne $p) {
+          if ($p -is $TBlock -and $p.Parent -is $TCmd) { $block = (Get-Given $p.Parent).cmd; break }
+          $p = $p.Parent
+        }
+        [void]$cmds.Add(@{ name = $name; raw = $raw; argv = @($argv); writes = @($writes); dynamic = $dynamic; up = $up; block = $block })
+      }
+      $vars = New-Object System.Collections.ArrayList
+      foreach ($a in $ast.FindAll({ param($n) ($n -is $TAssign) -or ($n -is $TEach) }, $true)) {
+        $left = if ($a -is $TEach) { $a.Variable } else { $a.Left }
+        while ($left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
+        if (-not ($left -is $TVar)) { continue }
+        $g = if ($a -is $TEach) { Get-Given $a.Condition } elseif ([string]$a.Operator -eq 'Equals') { Get-Given $a.Right } else { @{ cmd = -1; vals = @() } }
+        [void]$vars.Add(@{ name = $left.VariablePath.UserPath; cmd = $g.cmd; vals = $g.vals })
       }
       $members = New-Object System.Collections.ArrayList
       foreach ($m in $ast.FindAll({ param($n) $n -is $TMember }, $true)) {
         $member = if ($m.Member -is $TString) { [string]$m.Member.Value } else { $m.Member.Extent.Text }
         [void]$members.Add(@{ target = $m.Expression.Extent.Text; member = $member; text = $m.Extent.Text })
       }
-      $res = @{ cmds = @($cmds); members = @($members) }
+      $res = @{ cmds = @($cmds); members = @($members); vars = @($vars) }
     }
   } catch {
     $res = @{ error = [string]$_ }
@@ -207,6 +249,16 @@ fn strings(v: Option<&Value>) -> Vec<String> {
     }).collect()
 }
 
+/// A command's number (-1: none).
+fn index(v: Option<&Value>) -> Option<usize> {
+    v.and_then(Value::as_u64).map(|n| n as usize)
+}
+
+fn up_of(v: Option<&Value>) -> Option<Up> {
+    let v = v.filter(|v| v.is_object())?;
+    Some(index(v.get("cmd")).map_or_else(|| Up::Values(strings(v.get("vals"))), Up::Cmd))
+}
+
 fn from_json(answer: &str) -> Result<Parsed, String> {
     let v: Value = serde_json::from_str(answer).map_err(|_| "PowerShell's parser gave an answer Relay couldn't read".to_string())?;
     if let Some(e) = v.get("error").and_then(Value::as_str) {
@@ -219,7 +271,16 @@ fn from_json(answer: &str) -> Result<Parsed, String> {
         let name = base_name(name);
         // "$tool" or "$(…)" as the name: computed when it runs.
         let dynamic = c.get("dynamic").and_then(Value::as_bool).unwrap_or(false) || raw.starts_with('$') || raw.contains("$(");
-        out.cmds.push(Cmd { name, raw, args: strings(c.get("argv")), writes: strings(c.get("writes")), reads: Vec::new(), dynamic });
+        out.cmds.push(Cmd { name, raw, args: strings(c.get("argv")), writes: strings(c.get("writes")), reads: Vec::new(), dynamic, up: up_of(c.get("up")), block: index(c.get("block")), and: false });
+    }
+    for x in list(v.get("vars")) {
+        let name = x.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let vals = match index(x.get("cmd")) {
+            Some(n) => vec![Val::From(n)],
+            None => strings(x.get("vals")).into_iter().map(Val::Text).collect(),
+        };
+        let vals = if vals.is_empty() { vec![Val::Unknown] } else { vals };
+        out.vars.entry(name).or_default().extend(vals);
     }
     for m in list(v.get("members")) {
         let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();

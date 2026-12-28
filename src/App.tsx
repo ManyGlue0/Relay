@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { api, on, type ChatSummary, type McpStatus, type Message, type StreamDelta } from "./lib/api";
+import { api, on, type ChatSummary, type McpStatus, type Message, type Steer, type StreamDelta } from "./lib/api";
 import { startPage } from "./lib/page";
 import { comeBack, handleEscape, toKeep, useDark, useStore } from "./lib/store";
 import { ChatView } from "./components/ChatView";
@@ -9,6 +9,7 @@ import { FilesPanel } from "./components/FilesPanel";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { Sidebar } from "./components/Sidebar";
 import { RAIL, TitleBar } from "./components/TitleBar";
+import { BackSheet } from "./components/BackSheet";
 import { Toasts } from "./components/ui";
 
 const MIN_SIDEBAR = 220;
@@ -56,6 +57,10 @@ export default function App() {
       on<McpStatus>("mcp-status", (st) => useStore.getState().applyMcpStatus(st)),
       on("mcp-servers-changed", () => void useStore.getState().refreshMcp()),
       on("skills-changed", () => void useStore.getState().refreshSkills()),
+      on<{ chatId: string; items: Steer[] }>("steer-left", (l) => useStore.getState().returnSteers(l.chatId, l.items)),
+      on<{ providerId: string; model: string }>("model-caps", (m) =>
+        void api.modelCaps(m.providerId, m.model).then((c) => useStore.setState((s) => ({ caps: { ...s.caps, [`${m.providerId}/${m.model}`]: c } }))),
+      ),
       on("agent-blocked", () => useStore.setState((s) => ({ blockedSeq: s.blockedSeq + 1 }))),
       on<{ chatId: string; waiting: boolean }>("chat-waiting", (w) => useStore.setState((s) => ({ waiting: { ...s.waiting, [w.chatId]: w.waiting } }))),
       on<{ providerId: string; model: string; context: number }>("model-context", (c) =>
@@ -171,6 +176,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <BackSheet />
       <Toasts />
     </div>
   );

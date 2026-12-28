@@ -160,8 +160,9 @@ session; a new session starts with the mode used last.
 |---|---|---|---|---|
 | Read files in the folder | runs | runs | runs | runs |
 | Write / edit files in the folder | asks | runs | runs | runs |
-| Delete in the folder | asks | runs (checkpoints undo it) | refused | runs |
-| Commands | ask | ask | run if the rules allow, else refused | run |
+| Delete in the folder | asks | runs (checkpoints undo it) | runs, except `.git` | runs |
+| Commands that only look at the folder | run | run | run | run |
+| Other commands | ask, or "Always allow" | ask, or "Always allow" | run if the rules allow, else refused | run |
 | Anything outside the folder | asks | asks | rules (below) | runs |
 | Web, MCP, skills | their own policies | their own policies | their own policies, "ask" counts as refused | run |
 | Checkpoints | yes | yes | yes | yes |
@@ -183,8 +184,10 @@ Auto is for working **unattended**. Three rules shape it:
 
 1. **It never pauses.** Nothing in Auto waits for an answer. What isn't allowed
    is refused with a reason, and the model carries on with the rest.
-2. **It's strict about losing things.** Deleting, overwriting outside the
-   folder, destructive git, and reading credentials are refused.
+2. **It's strict about losing things.** Deleting or overwriting outside the
+   folder, losing git history, and reading credentials are refused. Deletes
+   in the folder run: a checkpoint undoes them (0.8.0; at first every delete
+   was refused, which stopped ordinary work like a build clearing `dist`).
 3. **It doesn't get in the way of normal work.** Harmless commands and code run
    freely (`python -c "import torch; print(torch.__version__)"` is fine), and
    tools may write to their own scratch areas.
@@ -193,8 +196,8 @@ Auto is for working **unattended**. Three rules shape it:
 
 | Zone | Read | Write | Delete |
 |---|---|---|---|
-| The folder | yes | yes | refused (checkpoints protect the rest) |
-| Scratch areas | yes | yes | yes |
+| The folder | yes | yes | yes, except `.git` and the folder itself |
+| Scratch areas | yes | yes | **refused** (Python: only what the command made) |
 | Credential locations | **refused** | refused | refused |
 | Everything else (protected) | yes | **refused** | **refused** |
 
@@ -231,8 +234,10 @@ Refused in Auto:
 
 | Rule | Examples |
 |---|---|
-| Deleting | `Remove-Item`, `rm`, `del`, `rd /s`, `rmdir`, `unlink`, `shred`, `[IO.File]::Delete`, `cipher /w`, `robocopy /MIR` and `/PURGE`, `Clear-Content` on files |
-| Destructive git | `git clean`, `reset --hard`, `checkout -- <path>` / `checkout .`, `restore` of files, `stash drop` / `clear`, `branch -D`, `push --force` (always), `filter-branch`, `gc --prune=now` |
+| Deleting outside | `Remove-Item`, `rm`, `del`, `rd /s`, `find -delete`, `[IO.File]::Delete`, `robocopy /MIR`, `rimraf`… of anything outside the folder, through any variable, pipe, wildcard, `cd`, script or link; `cipher /w` |
+| Deleting `.git` | anything that is, or holds, a `.git` folder; the session's folder itself |
+| Unclear delete | a target Relay can't follow (`rm $(cat list)`, an unset variable), or a delete with no checkpoint to undo it |
+| Destructive git | `clean -ff`, `stash drop` / `clear`, `branch -D`, `push --force` (always), `filter-branch`, `gc --prune=now`; and `clean`, `reset --hard`, `checkout -- <path>`, `restore` when they reach files outside the folder |
 | Writing outside | any write or redirection to a protected path |
 | Reading credentials | any path in the credential list, `cmdkey /list`, `vaultcmd` |
 | Uploading | `curl -T` / `-F` / `--data @file` / `--data-binary @file`, `Invoke-WebRequest` / `Invoke-RestMethod` with `-InFile` or a body read from a file, `scp`, `sftp`, `rsync` to a remote |
@@ -487,6 +492,17 @@ Each step ends in something Andrea can test on its own.
 6. The agent icon: try a code mark (Lucide `code-xml`, as in Claude Desktop)
    and a robot face (`bot`) on screen beside the chat bubble, measure the
    optical centering, pick one.
+
+7. Deletes in Auto (0.8.0): judged by where they happen. Inside the folder they
+   run; `.git` never; outside, Temp and caches included, never. Big files past
+   the checkpoint's cap may go too.
+8. Messages while it works (0.8.0): read after the current step; an approval or
+   question waiting is answered by them.
+9. Read-only commands don't ask in Ask modes; "Always allow" covers a kind of
+   command ("npm test", any options) in one folder. What Auto would refuse asks
+   every time.
+10. Finished steps fold into one line; Retry asks whether to put files back.
+11. The system prompt doesn't name the mode, so switching keeps the cache.
 
 ## Still open
 

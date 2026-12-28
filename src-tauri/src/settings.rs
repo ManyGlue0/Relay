@@ -87,6 +87,9 @@ pub struct FolderPrefs {
     pub auto_push: bool,
     /// Secret environment variables Auto leaves in commands (their values are masked).
     pub allow_secrets: Vec<String>,
+    /// Commands that run without asking in Ask every time and Accept edits
+    /// ("npm test": with any options).
+    pub allow_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

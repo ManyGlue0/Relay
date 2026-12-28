@@ -18,6 +18,8 @@ import {
   type ModelCaps,
   type ModelRef,
   type Preset,
+  type RestorePreview,
+  type Steer,
   type Provider,
   type ProviderStatus,
   type SearchHit,
@@ -96,6 +98,12 @@ interface State {
   waiting: Record<string, boolean>;
   /** A running reply's context so far, per chat (round by round, from `chat-context`). */
   liveContext: Record<string, number>;
+  /** Messages sent to agents at work, until the model reads them, per chat. */
+  queued: Record<string, Steer[]>;
+  /** Bumped when Relay puts text back in the composer. */
+  draftTick: number;
+  /** Retry or an edit is about to answer again, and the old answer changed files: put them back? */
+  askBack: (RestorePreview & { answer: (a: "back" | "keep" | "cancel") => void }) | null;
   /** Chats whose floating to-do list is folded to a chip. */
   todoFolded: Record<string, boolean>;
   /** Checkpoints pruning made unrestorable, by id (for the step cards). */
@@ -114,6 +122,10 @@ interface State {
   /** Chat or Agent: the sidebar's list, and what "New" makes. */
   setView(view: ChatKind): void;
   send(text: string): Promise<boolean>;
+  /** Takes a message back before the model reads it: it returns to the composer. */
+  unsteer(id: string): Promise<void>;
+  /** Messages an ended reply never read go back to the composer. */
+  returnSteers(chatId: string, items: Steer[]): void;
   /** `keep`: the ids of the original's attachments that stay. */
   edit(messageId: string, text: string, keep: string[]): Promise<boolean>;
   regenerate(messageId: string, model?: ModelRef): Promise<void>;
@@ -199,6 +211,9 @@ export const useStore = create<State>((set, get) => ({
   blockedSeq: 0,
   waiting: {},
   liveContext: {},
+  queued: {},
+  draftTick: 0,
+  askBack: null,
   todoFolded: {},
   collapsed: {},
 
@@ -329,6 +344,26 @@ export const useStore = create<State>((set, get) => ({
       st.toast("Wait a moment: a file is still being prepared");
       return false;
     }
+    // The agent is at work: it reads this after its current step.
+    if (chatId && st.streaming[chatId] && st.current?.kind === "agent") {
+      const sent = files.flatMap((f) => f.attachment ?? []);
+      try {
+        const id = await api.steer(chatId, text, sent.map((a) => a.id));
+        if (id) {
+          set((s) => {
+            const { [draftKey]: _, ...left } = s.files;
+            // It may have been read before this came back.
+            if (read.has(id)) return { files: left };
+            return { files: left, queued: { ...s.queued, [chatId]: [...(s.queued[chatId] ?? []), { id, text, files: sent }] } };
+          });
+          return true;
+        }
+      } catch (e) {
+        st.toast(errorText(e));
+        return false;
+      }
+      // It just finished: this is the next message.
+    }
     const attachments = files.map((f) => f.attachment!.id);
     try {
       const res = await api.send({ chatId, text, attachments, providerId: model.providerId, model: model.model, options: chatId ? undefined : st.draftOptions });
@@ -358,10 +393,27 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  async unsteer(id) {
+    const chatId = get().currentId;
+    const item = chatId ? get().queued[chatId]?.find((q) => q.id === id) : undefined;
+    if (!chatId || !item) return;
+    if (await api.unsteer(chatId, id).catch(() => false)) get().returnSteers(chatId, [item]);
+    else dropQueued(chatId, id);
+  },
+
+  returnSteers(chatId, items) {
+    const text = [drafts.get(chatId), ...items.map((i) => i.text)].filter((t) => t?.trim()).join("\n\n");
+    if (text) drafts.set(chatId, text);
+    const files = items.flatMap((i) => i.files).map((a) => ({ key: tempKey(), name: a.name, ready: true, attachment: a }));
+    items.forEach((i) => dropQueued(chatId, i.id));
+    set((s) => ({ draftTick: s.draftTick + 1, ...(files.length ? { files: { ...s.files, [chatId]: [...(s.files[chatId] ?? []), ...files] } } : {}) }));
+  },
+
   async edit(messageId, text, keep) {
     const st = get();
     const model = activeModel(st);
     if (!model || !st.current) return false;
+    if (!(await filesFirst(st.current, messageId))) return false;
     try {
       const chat = await api.edit(st.current.id, messageId, text, keep, model.providerId, model.model);
       set((s) => ({ current: chat, chats: s.chats.map((c) => (c.id === chat.id ? { ...c, archived: chat.archived } : c)), streaming: { ...s.streaming, [chat.id]: true } }));
@@ -377,6 +429,7 @@ export const useStore = create<State>((set, get) => ({
     const st = get();
     const model = ref ?? activeModel(st);
     if (!model || !st.current) return;
+    if (!(await filesFirst(st.current, messageId))) return;
     try {
       if (ref) st.pickModel(ref);
       const chat = await api.regenerate(st.current.id, messageId, model.providerId, model.model);
@@ -419,7 +472,11 @@ export const useStore = create<State>((set, get) => ({
   async decideTool(messageId, callId, decision) {
     try {
       await api.decideTool(messageId, callId, decision);
-      if (decision === "always") void get().refreshMcp();
+      if (decision === "always") {
+        void get().refreshMcp();
+        // A command the folder allows from now on lives in settings.
+        void api.getSettings().then((settings) => set({ settings }));
+      }
     } catch (e) {
       get().toast(errorText(e));
     }
@@ -642,6 +699,11 @@ export const useStore = create<State>((set, get) => ({
   },
 
   applyDelta(d) {
+    for (const op of d.ops) {
+      if (op.op !== "user" || op.part.type !== "user") continue;
+      read.add(op.part.id);
+      dropQueued(d.chatId, op.part.id);
+    }
     let missing = false;
     let reload = false;
     set((s) => {
@@ -761,6 +823,35 @@ export const useStore = create<State>((set, get) => ({
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 }));
+
+/** Messages the model has read (one can be read before its send comes back). */
+const read = new Set<string>();
+
+function dropQueued(chatId: string, id: string) {
+  useStore.setState((s) => {
+    const list = s.queued[chatId]?.filter((q) => q.id !== id);
+    if (!list || list.length === s.queued[chatId].length) return {};
+    const { [chatId]: _, ...rest } = s.queued;
+    return { queued: list.length ? { ...rest, [chatId]: list } : rest };
+  });
+}
+
+/** Before a session answers a message again: if the answers it replaces changed
+ *  files that are still changed, asks whether to put them back. False: don't. */
+async function filesFirst(chat: Chat, messageId: string): Promise<boolean> {
+  if (chat.kind !== "agent") return true;
+  const from = chat.messages.findIndex((m) => m.id === messageId);
+  const first = chat.messages.slice(Math.max(0, from)).flatMap((m) => m.parts ?? []);
+  const checkpoint = first.map((p) => (p.type === "tool" ? p.detail?.checkpoint : undefined)).find((c) => c != null);
+  if (checkpoint == null) return true;
+  const st = useStore.getState();
+  const would = await api.restorePreview(chat.id, checkpoint).catch((e) => void st.toast(errorText(e)));
+  if (!would || would.back.length + would.removed.length === 0) return true;
+  const answer = await new Promise<"back" | "keep" | "cancel">((resolve) => useStore.setState({ askBack: { ...would, answer: resolve } }));
+  useStore.setState({ askBack: null });
+  if (answer === "back") await st.restoreTo(checkpoint);
+  return answer !== "cancel";
+}
 
 let tempSeq = 0;
 const tempKey = () => `f${++tempSeq}`;
